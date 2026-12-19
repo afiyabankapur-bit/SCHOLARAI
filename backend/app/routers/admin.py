@@ -1,0 +1,289 @@
+import json
+from collections import Counter
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from app.core.security import require_admin
+from app.db.database import get_db
+from app.db.models import (
+    ActivityLog,
+    Application,
+    DocumentVerification,
+    Notification,
+    Scholarship,
+    StudentProfile,
+    User,
+)
+from app.routers.profile import compute_completion
+from app.routers.scholarships import serialize_scholarship
+from app.schemas import (
+    AdminDocReviewRequest,
+    BroadcastNotificationRequest,
+    ScholarshipWriteRequest,
+)
+
+router = APIRouter(prefix="/api/admin", tags=["Admin Management"])
+
+
+@router.get("/overview")
+def admin_overview(
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    students = db.query(User).filter(User.role == "student").all()
+    scholarships = db.query(Scholarship).all()
+    apps = db.query(Application).all()
+    docs = db.query(DocumentVerification).all()
+
+    app_counts = Counter(a.status for a in apps)
+    doc_counts = Counter(d.status for d in docs)
+    flagged = sum(1 for d in docs if d.status in {"Suspicious", "Unable to Verify"} or d.manual_review_requested)
+
+    return {
+        "total_students": len(students),
+        "total_scholarships": len(scholarships),
+        "total_applications": len(apps),
+        "flagged_documents": flagged,
+        "applications_by_status": [
+            {"status": k, "count": v} for k, v in app_counts.items()
+        ] or [{"status": "None", "count": 0}],
+        "documents_by_status": [
+            {"status": k, "count": v} for k, v in doc_counts.items()
+        ] or [{"status": "No Uploads", "count": 0}],
+    }
+
+
+@router.get("/students")
+def list_students(
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    students = db.query(User).filter(User.role == "student").order_by(User.created_at.desc()).all()
+    profiles = {p.user_id: p for p in db.query(StudentProfile).all()}
+    result = []
+    for u in students:
+        p = profiles.get(u.id)
+        result.append(
+            {
+                "id": u.id,
+                "full_name": u.full_name,
+                "email": u.email,
+                "mobile": u.mobile,
+                "state": u.state,
+                "category": u.category,
+                "is_active": u.is_active,
+                "completion_percentage": compute_completion(p) if p else 0,
+            }
+        )
+    return {"items": result}
+
+
+@router.patch("/students/{user_id}/toggle")
+def toggle_student(
+    user_id: int,
+    admin_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    u = db.query(User).filter(User.id == user_id, User.role == "student").first()
+    if not u:
+        raise HTTPException(status_code=404, detail="Student account not found.")
+    u.is_active = not u.is_active
+    db.add(
+        ActivityLog(
+            user_id=admin_user.id,
+            action="ADMIN_TOGGLE_STUDENT",
+            details=f"Admin set student {u.email} active={u.is_active}",
+        )
+    )
+    db.commit()
+    return {"id": u.id, "is_active": u.is_active}
+
+
+@router.post("/scholarships")
+def create_scholarship(
+    payload: ScholarshipWriteRequest,
+    admin_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    data = payload.model_dump()
+    data["required_documents"] = json.dumps(payload.required_documents)
+    sch = Scholarship(**data)
+    db.add(sch)
+    db.add(
+        ActivityLog(
+            user_id=admin_user.id,
+            action="ADMIN_SCHOLARSHIP_CREATED",
+            details=f"Admin created scholarship: {payload.name}",
+        )
+    )
+    db.commit()
+    db.refresh(sch)
+    return serialize_scholarship(sch)
+
+
+@router.put("/scholarships/{sch_id}")
+def update_scholarship(
+    sch_id: int,
+    payload: ScholarshipWriteRequest,
+    admin_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    sch = db.query(Scholarship).filter(Scholarship.id == sch_id).first()
+    if not sch:
+        raise HTTPException(status_code=404, detail="Scholarship not found.")
+    data = payload.model_dump()
+    data["required_documents"] = json.dumps(payload.required_documents)
+    for k, v in data.items():
+        setattr(sch, k, v)
+    db.add(
+        ActivityLog(
+            user_id=admin_user.id,
+            action="ADMIN_SCHOLARSHIP_UPDATED",
+            details=f"Admin updated scholarship #{sch_id}: {payload.name}",
+        )
+    )
+    db.commit()
+    db.refresh(sch)
+    return serialize_scholarship(sch)
+
+
+@router.delete("/scholarships/{sch_id}")
+def delete_scholarship(
+    sch_id: int,
+    admin_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    sch = db.query(Scholarship).filter(Scholarship.id == sch_id).first()
+    if not sch:
+        raise HTTPException(status_code=404, detail="Scholarship not found.")
+    name = sch.name
+    db.delete(sch)
+    db.add(
+        ActivityLog(
+            user_id=admin_user.id,
+            action="ADMIN_SCHOLARSHIP_DELETED",
+            details=f"Admin deleted scholarship #{sch_id}: {name}",
+        )
+    )
+    db.commit()
+    return {"deleted": True}
+
+
+@router.get("/documents")
+def list_documents_queue(
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    docs = db.query(DocumentVerification).order_by(DocumentVerification.created_at.desc()).all()
+    users = {u.id: u for u in db.query(User).all()}
+    items = []
+    for d in docs:
+        u = users.get(d.user_id)
+        try:
+            issues = json.loads(d.issues_json)
+        except Exception:
+            issues = [d.issues_json]
+        items.append(
+            {
+                "id": d.id,
+                "student_name": u.full_name if u else "Unknown",
+                "student_email": u.email if u else "",
+                "document_type": d.document_type,
+                "document_label": d.document_label,
+                "filename": d.filename,
+                "status": d.status,
+                "anomaly_score": d.anomaly_score,
+                "issues": issues,
+                "manual_review_requested": d.manual_review_requested,
+                "admin_decision": d.admin_decision,
+                "admin_notes": d.admin_notes,
+                "created_at": d.created_at.isoformat(),
+            }
+        )
+    return {"items": items}
+
+
+@router.post("/documents/{doc_id}/review")
+def review_document(
+    doc_id: int,
+    payload: AdminDocReviewRequest,
+    admin_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    doc = db.query(DocumentVerification).filter(DocumentVerification.id == doc_id).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document record not found.")
+
+    doc.admin_decision = payload.decision
+    doc.admin_notes = payload.notes
+    if payload.decision == "Approved":
+        doc.status = "Verified"
+    elif payload.decision == "Rejected":
+        doc.status = "Invalid"
+
+    db.add(
+        Notification(
+            user_id=doc.user_id,
+            notification_type="document_update",
+            title=f"Manual Verification {payload.decision}: {doc.document_label}",
+            message=payload.notes or f"An administrator reviewed your document and marked it {payload.decision}.",
+            is_read=False,
+        )
+    )
+    db.add(
+        ActivityLog(
+            user_id=admin_user.id,
+            action="ADMIN_DOC_REVIEW",
+            details=f"Admin marked Doc #{doc.id} ({doc.document_label}) as {payload.decision}",
+        )
+    )
+    db.commit()
+    return {"ok": True, "status": doc.status, "admin_decision": doc.admin_decision}
+
+
+@router.post("/notifications/broadcast")
+def broadcast_notification(
+    payload: BroadcastNotificationRequest,
+    admin_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    students = db.query(User).filter(User.role == "student", User.is_active == True).all()  # noqa: E712
+    for st in students:
+        db.add(
+            Notification(
+                user_id=st.id,
+                notification_type=payload.notification_type,
+                title=payload.title,
+                message=payload.message,
+                is_read=False,
+            )
+        )
+    db.add(
+        ActivityLog(
+            user_id=admin_user.id,
+            action="ADMIN_BROADCAST",
+            details=f"Broadcast '{payload.title}' to {len(students)} active students",
+        )
+    )
+    db.commit()
+    return {"sent_count": len(students)}
+
+
+@router.get("/activity")
+def get_activity_logs(
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    logs = db.query(ActivityLog).order_by(ActivityLog.created_at.desc()).limit(60).all()
+    return {
+        "items": [
+            {
+                "id": l.id,
+                "user_id": l.user_id,
+                "action": l.action,
+                "details": l.details,
+                "created_at": l.created_at.isoformat(),
+            }
+            for l in logs
+        ]
+    }
