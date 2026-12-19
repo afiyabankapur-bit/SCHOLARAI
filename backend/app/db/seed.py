@@ -1,5 +1,6 @@
 import json
 from sqlalchemy.orm import Session
+from app.core.config import DEMO_ADMIN, DEMO_MODE, DEMO_STUDENT
 from app.core.security import hash_password
 from app.db.models import (
     User,
@@ -382,12 +383,15 @@ def seed_database(db: Session):
             db.add(Scholarship(**item))
         db.commit()
 
+    if not DEMO_MODE:
+        return
+
     # Ensure demo admin exists
-    admin = db.query(User).filter(User.email == "admin@scholarai.in").first()
+    admin = db.query(User).filter(User.email == DEMO_ADMIN).first()
     if not admin:
         admin = User(
             full_name="Dr. Meera Deshmukh (Admin)",
-            email="admin@scholarai.in",
+            email=DEMO_ADMIN,
             mobile="9800000001",
             password_hash=hash_password("Admin@123"),
             role="admin",
@@ -400,11 +404,11 @@ def seed_database(db: Session):
         db.refresh(admin)
 
     # Ensure demo student exists
-    student = db.query(User).filter(User.email == "ananya.student@scholarai.in").first()
+    student = db.query(User).filter(User.email == DEMO_STUDENT).first()
     if not student:
         student = User(
             full_name="Ananya Nair",
-            email="ananya.student@scholarai.in",
+            email=DEMO_STUDENT,
             mobile="9845012345",
             password_hash=hash_password("Student@123"),
             role="student",

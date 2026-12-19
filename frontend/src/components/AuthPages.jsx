@@ -157,29 +157,31 @@ export default function AuthPages({ initialMode = 'login', onBackHome }) {
             </p>
           </div>
 
-          <div className="mt-8 pt-6 border-t border-[#E9E5D8]/15 space-y-3">
-            <p className="text-xs font-bold uppercase tracking-wider text-[#E9E5D8]/70">
-              Quick Demo Evaluation Accounts
-            </p>
-            <div className="grid grid-cols-1 gap-2">
-              <button
-                type="button"
-                onClick={() => handleQuickDemo('ananya.student@scholarai.in', 'Student@123')}
-                className="w-full text-left px-3.5 py-2.5 rounded-xl bg-[#46533D]/60 hover:bg-[#46533D] border border-[#E9E5D8]/15 transition-colors"
-              >
-                <p className="text-xs font-bold">Demo Student: Ananya Nair (OBC · Karnataka)</p>
-                <p className="text-[11px] text-[#E9E5D8]/75">ananya.student@scholarai.in / Student@123</p>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleQuickDemo('admin@scholarai.in', 'Admin@123')}
-                className="w-full text-left px-3.5 py-2.5 rounded-xl bg-[#E9E5D8]/10 hover:bg-[#E9E5D8]/20 border border-[#E9E5D8]/15 transition-colors"
-              >
-                <p className="text-xs font-bold">Demo Admin Panel Account</p>
-                <p className="text-[11px] text-[#E9E5D8]/75">admin@scholarai.in / Admin@123</p>
-              </button>
+          {import.meta.env.DEV && import.meta.env.VITE_DEMO_MODE === 'true' && (
+            <div className="mt-8 pt-6 border-t border-[#E9E5D8]/15 space-y-3">
+              <p className="text-xs font-bold uppercase tracking-wider text-[#E9E5D8]/70">
+                Quick Demo Evaluation Accounts
+              </p>
+              <div className="grid grid-cols-1 gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleQuickDemo('ananya.student@scholarai.in', 'Student@123')}
+                  className="w-full text-left px-3.5 py-2.5 rounded-xl bg-[#46533D]/60 hover:bg-[#46533D] border border-[#E9E5D8]/15 transition-colors"
+                >
+                  <p className="text-xs font-bold">Demo Student: Ananya Nair (OBC · Karnataka)</p>
+                  <p className="text-[11px] text-[#E9E5D8]/75">ananya.student@scholarai.in / Student@123</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleQuickDemo('admin@scholarai.in', 'Admin@123')}
+                  className="w-full text-left px-3.5 py-2.5 rounded-xl bg-[#E9E5D8]/10 hover:bg-[#E9E5D8]/20 border border-[#E9E5D8]/15 transition-colors"
+                >
+                  <p className="text-xs font-bold">Demo Admin Panel Account</p>
+                  <p className="text-[11px] text-[#E9E5D8]/75">admin@scholarai.in / Admin@123</p>
+                </button>
+              </div>
             </div>
-          </div>
+          )}
         </div>
 
         {/* Right Form Panel */}

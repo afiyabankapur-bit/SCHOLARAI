@@ -1,4 +1,6 @@
 import os
+import secrets
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from dotenv import load_dotenv
 from cryptography.fernet import Fernet
@@ -8,7 +10,15 @@ ENV_PATH = BASE_DIR / ".env"
 if ENV_PATH.exists():
     load_dotenv(ENV_PATH)
 
-UPLOAD_DIR = BASE_DIR / "encrypted_uploads"
+DEMO_ADMIN = "admin@scholarai.in"
+DEMO_STUDENT = "ananya.student@scholarai.in"
+DEMO_EMAILS = frozenset((DEMO_ADMIN, DEMO_STUDENT))
+DEMO_MODE = os.getenv("SCHOLARAI_MODE", "").strip().lower() == "demo"
+
+# Never point a public demo at the configured database or existing uploads.
+_demo_dir = TemporaryDirectory(prefix="scholarai-demo-", ignore_cleanup_errors=True) if DEMO_MODE else None
+DATA_DIR = Path(_demo_dir.name) if _demo_dir else BASE_DIR
+UPLOAD_DIR = DATA_DIR / "encrypted_uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -26,19 +36,21 @@ def _load_or_create_fernet_key() -> str:
 
 class Settings:
     PROJECT_NAME: str = "SCHOLARAI API"
-    DATABASE_URL: str = os.getenv(
+    DATABASE_URL: str = "sqlite://" if DEMO_MODE else os.getenv(
         "DATABASE_URL",
         "mysql+pymysql://root:password@127.0.0.1:3306/scholarai",
     )
-    SQLITE_FALLBACK_URL: str = f"sqlite:///{(BASE_DIR / 'scholarai.db').as_posix()}"
-    JWT_SECRET_KEY: str = os.getenv(
+    SQLITE_FALLBACK_URL: str = f"sqlite:///{(DATA_DIR / 'scholarai.db').as_posix()}"
+    JWT_SECRET_KEY: str = secrets.token_urlsafe(48) if DEMO_MODE else os.getenv(
         "JWT_SECRET_KEY",
         "scholarai-dev-jwt-secret-change-in-production-2026",
     )
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 3  # 3 days
-    DOCUMENT_ENCRYPTION_KEY: str = _load_or_create_fernet_key()
-    GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
+    DOCUMENT_ENCRYPTION_KEY: str = (
+        Fernet.generate_key().decode("ascii") if DEMO_MODE else _load_or_create_fernet_key()
+    )
+    GEMINI_API_KEY: str = "" if DEMO_MODE else os.getenv("GEMINI_API_KEY", "").strip()
     GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
     CORS_ORIGINS: list[str] = [
         o.strip()

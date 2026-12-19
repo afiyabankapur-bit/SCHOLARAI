@@ -9,7 +9,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
+from app.core.config import DEMO_EMAILS, DEMO_MODE, settings
 from app.db.database import get_db
 from app.db.models import User
 
@@ -71,6 +71,10 @@ def decrypt_bytes(token: bytes) -> bytes:
     return _fernet.decrypt(token)
 
 
+def blocked_demo_identity(email: str) -> bool:
+    return not DEMO_MODE and email.strip().lower() in DEMO_EMAILS
+
+
 def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
     db: Session = Depends(get_db),
@@ -85,6 +89,8 @@ def get_current_user(
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=401, detail="User account not found.")
+    if blocked_demo_identity(user.email) or blocked_demo_identity(payload.get("email", "")):
+        raise HTTPException(status_code=401, detail="Session unavailable. Please log in again.")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="Account is disabled. Contact support.")
     return user

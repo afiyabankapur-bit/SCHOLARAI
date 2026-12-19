@@ -45,13 +45,13 @@ function AppRouter() {
   return (
     <LandingPage
       onNavigateAuth={(mode) => setView(mode)}
-      onEnterDemoDashboard={async () => {
+      onEnterDemoDashboard={import.meta.env.DEV && import.meta.env.VITE_DEMO_MODE === 'true' ? async () => {
         try {
           await login('ananya.student@scholarai.in', 'Student@123');
         } catch {
           setView('login');
         }
-      }}
+      } : undefined}
     />
   );
 }

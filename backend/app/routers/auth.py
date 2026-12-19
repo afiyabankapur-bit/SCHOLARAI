@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 
 from app.core import password_recovery as recovery
 from app.core.security import (
+    blocked_demo_identity,
     create_access_token,
     get_current_user,
     hash_password,
@@ -38,7 +39,7 @@ def _serialize_user(user: User) -> dict:
 def register(payload: RegisterRequest, db: Session = Depends(get_db)):
     email = payload.email.strip().lower()
     existing = db.query(User).filter(User.email == email).first()
-    if existing:
+    if existing or blocked_demo_identity(email):
         raise HTTPException(status_code=400, detail="An account with this email already exists.")
 
     user = User(
@@ -88,7 +89,7 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)):
 def login(payload: LoginRequest, db: Session = Depends(get_db)):
     email = payload.email.strip().lower()
     user = db.query(User).filter(User.email == email).first()
-    if not user or not verify_password(payload.password, user.password_hash):
+    if not user or blocked_demo_identity(user.email) or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password.")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="This account has been deactivated by an administrator.")
@@ -118,7 +119,7 @@ def forgot_password(payload: ForgotPasswordRequest, background: BackgroundTasks)
 def reset_password(payload: ResetPasswordRequest, db: Session = Depends(get_db)):
     code = payload.reset_token.strip()
     invalid = HTTPException(status_code=400, detail="Invalid or expired reset code.")
-    if not recovery.valid_format_and_time(code):
+    if blocked_demo_identity(payload.email) or not recovery.valid_format_and_time(code):
         raise invalid
     # Consume the code and change the password in one conditional write.
     changed = db.query(User).filter_by(

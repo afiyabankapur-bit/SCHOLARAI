@@ -9,6 +9,8 @@ import time
 from email.headerregistry import Address
 from email.message import EmailMessage
 
+from app.core.config import DEMO_MODE
+from app.core.security import blocked_demo_identity
 from app.db.database import SessionLocal
 from app.db.models import User
 
@@ -17,7 +19,7 @@ MAIL_KEYS = ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD", "SMTP_FROM")
 
 
 def mail_configured():
-    return all(os.getenv(key, "").strip() for key in MAIL_KEYS)
+    return not DEMO_MODE and all(os.getenv(key, "").strip() for key in MAIL_KEYS)
 
 
 def digest(code: str) -> str:
@@ -51,7 +53,7 @@ def deliver_reset(email: str):
     # Background work owns its session and releases it before SMTP.
     with SessionLocal() as db:
         user = db.query(User).filter_by(email=email, is_active=True).first()
-        if not user:
+        if not user or blocked_demo_identity(user.email):
             return
         recipient, user_id = user.email, user.id
         code = f"{int(time.time()) + TTL:08x}-{secrets.token_hex(16)}"

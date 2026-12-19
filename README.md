@@ -96,6 +96,30 @@ Open the app in your browser: **`http://localhost:5173`**
 
 ## Demo Evaluation Accounts
 
+Normal startup skips demo accounts and reserves the two addresses below. Existing
+demo rows are preserved but cannot sign in, recover passwords or use old sessions.
+Provision a separate administrator with a different address before switching over.
+
+For local evaluation only, use separate PowerShell terminals from the repository root.
+
+```powershell
+# Terminal 1
+cd backend
+$env:SCHOLARAI_MODE = "demo"
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+
+# Terminal 2
+cd frontend
+$env:VITE_DEMO_MODE = "true"
+npm run dev
+```
+
+Use one backend process. Each demo restart creates a fresh temporary SQLite database,
+upload directory and keys. SMTP and Gemini are disabled. Never enter real data.
+Close both terminals to clear these session settings. Production frontend builds
+always omit demo sign-in controls. The smoke test selects demo mode in its own process.
+
+
 - **Student Account:** `ananya.student@scholarai.in` / `Student@123`
 - **Admin Account:** `admin@scholarai.in` / `Admin@123`
 
@@ -108,9 +132,10 @@ Open the app in your browser: **`http://localhost:5173`**
 ```powershell
 # Backend end-to-end API suite
 cd backend
+python -m unittest test_demo_auth test_password_recovery
 python test_e2e.py
 
 # Frontend production build check
-cd frontend
+cd ../frontend
 npm run build
 ```

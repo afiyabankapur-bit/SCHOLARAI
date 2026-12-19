@@ -1,10 +1,15 @@
 import io
+import os
 from PIL import Image, ImageDraw
 from fastapi.testclient import TestClient
-from app.main import app
 
 
 def run_tests():
+    from app.core.config import DEMO_MODE
+    if not DEMO_MODE:
+        raise RuntimeError("The smoke suite requires an isolated demo process.")
+    from app.main import app
+
     with TestClient(app) as client:
         h = client.get("/api/health")
         print("HEALTH:", h.status_code, h.json())
@@ -120,4 +125,5 @@ def run_tests():
 
 
 if __name__ == "__main__":
+    os.environ["SCHOLARAI_MODE"] = "demo"
     run_tests()
