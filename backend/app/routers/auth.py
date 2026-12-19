@@ -1,7 +1,7 @@
-import secrets
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from app.core import password_recovery as recovery
 from app.core.security import (
     create_access_token,
     get_current_user,
@@ -107,30 +107,29 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
 
 
 @router.post("/forgot-password")
-def forgot_password(payload: ForgotPasswordRequest, db: Session = Depends(get_db)):
-    email = payload.email.strip().lower()
-    user = db.query(User).filter(User.email == email).first()
-    if not user:
-        return {"message": "If an account exists for this email, a reset code has been generated."}
-
-    code = secrets.token_hex(3).upper()
-    user.reset_code = code
-    db.commit()
-    return {
-        "message": "Password reset code generated (demo mode).",
-        "demo_reset_code": code,
-    }
+def forgot_password(payload: ForgotPasswordRequest, background: BackgroundTasks):
+    if not recovery.mail_configured():
+        raise HTTPException(status_code=503, detail="Password recovery is temporarily unavailable.")
+    background.add_task(recovery.deliver_reset, payload.email.strip().lower())
+    return {"message": "If your account is active, check your email for a code valid for 15 minutes."}
 
 
 @router.post("/reset-password")
 def reset_password(payload: ResetPasswordRequest, db: Session = Depends(get_db)):
-    email = payload.email.strip().lower()
-    user = db.query(User).filter(User.email == email).first()
-    if not user or not user.reset_code or user.reset_code != payload.reset_token.strip().upper():
-        raise HTTPException(status_code=400, detail="Invalid email or reset code.")
-
-    user.password_hash = hash_password(payload.new_password)
-    user.reset_code = None
+    code = payload.reset_token.strip()
+    invalid = HTTPException(status_code=400, detail="Invalid or expired reset code.")
+    if not recovery.valid_format_and_time(code):
+        raise invalid
+    # Consume the code and change the password in one conditional write.
+    changed = db.query(User).filter_by(
+        email=payload.email.strip().lower(), is_active=True, reset_code=recovery.digest(code)
+    ).update(
+        {User.password_hash: hash_password(payload.new_password), User.reset_code: None},
+        synchronize_session=False,
+    )
+    if changed != 1:
+        db.rollback()
+        raise invalid
     db.commit()
     return {"message": "Password has been reset successfully. Please sign in."}
 
@@ -149,5 +148,6 @@ def change_password(
     if not verify_password(payload.current_password, current_user.password_hash):
         raise HTTPException(status_code=400, detail="Current password is incorrect.")
     current_user.password_hash = hash_password(payload.new_password)
+    current_user.reset_code = None
     db.commit()
     return {"message": "Password updated successfully."}

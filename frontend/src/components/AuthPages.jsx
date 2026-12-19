@@ -106,12 +106,8 @@ export default function AuthPages({ initialMode = 'login', onBackHome }) {
     try {
       if (forgotData.step === 1) {
         const res = await authAPI.forgotPassword({ email: forgotData.email.trim() });
-        setNotice(
-          res.demo_reset_code
-            ? `Demo Reset Code generated: ${res.demo_reset_code}. Enter it below with your new password.`
-            : res.message
-        );
-        setForgotData((prev) => ({ ...prev, step: 2, reset_token: res.demo_reset_code || '' }));
+        setNotice(res.message);
+        setForgotData((prev) => ({ ...prev, step: 2, reset_token: '' }));
       } else {
         const res = await authAPI.resetPassword({
           email: forgotData.email.trim(),
@@ -119,6 +115,7 @@ export default function AuthPages({ initialMode = 'login', onBackHome }) {
           new_password: forgotData.new_password,
         });
         setNotice(res.message || 'Password reset successful! You can now log in.');
+        setForgotData({ email: '', reset_token: '', new_password: '', step: 1 });
         setMode('login');
       }
     } catch (err) {
@@ -406,6 +403,7 @@ export default function AuthPages({ initialMode = 'login', onBackHome }) {
                   type="email"
                   required
                   value={forgotData.email}
+                  readOnly={loading || forgotData.step === 2}
                   onChange={(e) => setForgotData({ ...forgotData, email: e.target.value })}
                   placeholder="student@college.edu.in"
                   className="w-full px-4 py-2.5 rounded-xl bg-white border border-[#46533D]/25 text-sm"
@@ -414,8 +412,10 @@ export default function AuthPages({ initialMode = 'login', onBackHome }) {
               {forgotData.step === 2 && (
                 <>
                   <div>
-                    <label className="block text-xs font-bold text-[#183D2F] mb-1.5">Reset Code</label>
+                    <label htmlFor="reset-code" className="block text-xs font-bold text-[#183D2F] mb-1.5">Code from email</label>
                     <input
+                      id="reset-code"
+                      autoComplete="one-time-code"
                       type="text"
                       required
                       value={forgotData.reset_token}
@@ -424,6 +424,11 @@ export default function AuthPages({ initialMode = 'login', onBackHome }) {
                     />
                   </div>
                   <div>
+                    <button type="button" disabled={loading} onClick={() => {
+                      setForgotData({ ...forgotData, step: 1, reset_token: '', new_password: '' });
+                      setError('');
+                      setNotice('');
+                    }} className="mb-3 text-sm underline">Request another code or change email</button>
                     <label className="block text-xs font-bold text-[#183D2F] mb-1.5">New Password</label>
                     <input
                       type="password"

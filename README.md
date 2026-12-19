@@ -59,6 +59,16 @@ GEMINI_API_KEY=your-google-gemini-api-key
 
 If using MySQL, make sure your MySQL Windows service is running. You may also import `backend/schema.sql` in MySQL Workbench, or let FastAPI auto-create the `scholarai` database and tables on startup.
 
+#### Password recovery
+
+Set `SMTP_HOST`, `SMTP_USER`, `SMTP_PASSWORD` and `SMTP_FROM` in the backend environment
+and restart the API. Use authenticated SMTP over TLS on port 465 and an approved sender
+address. Keep credentials out of source control. Missing settings disable reset requests
+with HTTP 503. The API never returns a code. Active users receive a single-use code
+valid for 15 minutes. Each new code replaces the previous one. Delivery runs in-process
+after the response, so monitor delivery failures. Rebuild the frontend before deployment.
+Existing demo codes are no longer accepted.
+
 ### 2. Install Dependencies (if not already installed)
 ```powershell
 cd backend
