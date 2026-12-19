@@ -13,7 +13,8 @@ if ENV_PATH.exists():
 DEMO_ADMIN = "admin@scholarai.in"
 DEMO_STUDENT = "ananya.student@scholarai.in"
 DEMO_EMAILS = frozenset((DEMO_ADMIN, DEMO_STUDENT))
-DEMO_MODE = os.getenv("SCHOLARAI_MODE", "").strip().lower() == "demo"
+APP_MODE = os.getenv("SCHOLARAI_MODE", "").strip().lower() or "production"
+DEMO_MODE = APP_MODE == "demo"
 
 # Never point a public demo at the configured database or existing uploads.
 _demo_dir = TemporaryDirectory(prefix="scholarai-demo-", ignore_cleanup_errors=True) if DEMO_MODE else None
@@ -36,11 +37,10 @@ def _load_or_create_fernet_key() -> str:
 
 class Settings:
     PROJECT_NAME: str = "SCHOLARAI API"
-    DATABASE_URL: str = "sqlite://" if DEMO_MODE else os.getenv(
-        "DATABASE_URL",
-        "mysql+pymysql://root:password@127.0.0.1:3306/scholarai",
+    DATABASE_URL: str = (
+        f"sqlite:///{(DATA_DIR / 'scholarai.db').as_posix()}"
+        if DEMO_MODE else os.getenv("DATABASE_URL", "").strip()
     )
-    SQLITE_FALLBACK_URL: str = f"sqlite:///{(DATA_DIR / 'scholarai.db').as_posix()}"
     JWT_SECRET_KEY: str = secrets.token_urlsafe(48) if DEMO_MODE else os.getenv(
         "JWT_SECRET_KEY",
         "scholarai-dev-jwt-secret-change-in-production-2026",

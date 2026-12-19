@@ -1,63 +1,83 @@
+import atexit
 import logging
+
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy.pool import StaticPool
 
-from app.core.config import settings
+from app.core.config import APP_MODE, settings
 
 logger = logging.getLogger("scholarai.db")
 Base = declarative_base()
 
 
-def _create_resilient_engine():
-    db_url = settings.DATABASE_URL
-    if db_url.startswith("mysql"):
-        try:
-            url_obj = make_url(db_url)
-            db_name = url_obj.database
-            # Ensure target MySQL database exists if server is reachable
-            if db_name:
-                server_url = url_obj.set(database=None)
-                temp_engine = create_engine(
-                    server_url,
-                    connect_args={"connect_timeout": 3},
-                    pool_pre_ping=True,
-                )
-                with temp_engine.connect() as conn:
-                    conn.execute(
-                        text(
-                            f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
-                            "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
-                        )
-                    )
-                    conn.commit()
-                temp_engine.dispose()
-
-            mysql_engine = create_engine(
-                db_url,
-                connect_args={"connect_timeout": 3},
-                pool_pre_ping=True,
-                pool_recycle=1800,
+def _ensure_development_database(url):
+    # Retain local MySQL bootstrapping without requiring production CREATE privileges.
+    server = create_engine(url.set(database=""), connect_args={"connect_timeout": 3})
+    try:
+        name = server.dialect.identifier_preparer.quote_identifier(url.database)
+        with server.begin() as conn:
+            conn.exec_driver_sql(
+                f"CREATE DATABASE IF NOT EXISTS {name} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
             )
-            with mysql_engine.connect() as conn:
-                conn.execute(text("SELECT 1"))
-            logger.info("Connected to MySQL database successfully.")
-            return mysql_engine, "mysql"
-        except Exception as exc:
-            logger.warning(
-                "MySQL not reachable (%s). Falling back to SQLite (%s).",
-                exc,
-                settings.SQLITE_FALLBACK_URL,
+    finally:
+        server.dispose()
+
+
+def _create_engine(mode, db_url):
+    if mode not in {"production", "development", "demo"}:
+        raise RuntimeError("Invalid SCHOLARAI_MODE. Choose production, development or demo.")
+    if not db_url:
+        raise RuntimeError(f"DATABASE_URL is required in {mode} mode. No database fallback is enabled.")
+    try:
+        url = make_url(db_url)
+    except (ArgumentError, ValueError, TypeError, KeyError) as exc:
+        raise RuntimeError(f"Invalid DATABASE_URL in {mode} mode ({type(exc).__name__}).") from None
+    backend = url.get_backend_name()
+    if mode == "production" and backend != "mysql":
+        raise RuntimeError("Production requires a MySQL DATABASE_URL. SQLite fallback is disabled.")
+    if mode == "demo" and backend != "sqlite":
+        raise RuntimeError("Demo mode requires isolated SQLite storage.")
+    if backend not in {"mysql", "sqlite"}:
+        raise RuntimeError("Unsupported DATABASE_URL. Use MySQL or explicit development SQLite.")
+    if backend == "mysql" and not url.database:
+        raise RuntimeError("MySQL DATABASE_URL must include a database name.")
+
+    candidate = None
+    try:
+        if backend == "mysql":
+            if mode == "development":
+                _ensure_development_database(url)
+            candidate = create_engine(
+                url, connect_args={"connect_timeout": 3}, pool_pre_ping=True, pool_recycle=1800
             )
+        else:
+            options = {"connect_args": {"check_same_thread": False}}
+            if url.database in (None, "", ":memory:"):
+                options["poolclass"] = StaticPool
+            candidate = create_engine(url, **options)
 
-    sqlite_engine = create_engine(
-        settings.SQLITE_FALLBACK_URL,
-        connect_args={"check_same_thread": False},
-    )
-    return sqlite_engine, "sqlite"
+        with candidate.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception as exc:
+        if candidate is not None:
+            candidate.dispose()
+        # Connection exceptions may contain credentials. Report only the error class.
+        raise RuntimeError(
+            f"Database startup failed in {mode} mode: cannot connect to {backend} "
+            f"({type(exc).__name__}). Check DATABASE_URL, server availability, database "
+            "name and permissions. No fallback was attempted."
+        ) from None
+
+    logger.info("Connected to %s in %s mode.", backend, mode)
+    return candidate, backend
 
 
-engine, ACTIVE_DB_BACKEND = _create_resilient_engine()
+engine, ACTIVE_DB_BACKEND = _create_engine(APP_MODE, settings.DATABASE_URL)
+# Close the startup pool before temporary demo storage is removed.
+atexit.register(engine.dispose)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
