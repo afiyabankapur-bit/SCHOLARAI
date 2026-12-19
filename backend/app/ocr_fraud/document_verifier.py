@@ -2,12 +2,14 @@ import hashlib
 import io
 import re
 from datetime import datetime
+from threading import Lock
+from time import monotonic
 from typing import Optional
 
 import cv2
 import numpy as np
 from PIL import Image, ImageChops
-from pypdf import PdfReader
+
 
 try:
     import pytesseract
@@ -31,13 +33,68 @@ def compute_sha256(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def _extract_pdf_text(raw: bytes) -> tuple[str, str]:
+IMAGE_OCR = "tesseract-ocr+opencv"
+PDF_OCR = "tesseract-ocr+pdfium"
+_PDF_LOCK = Lock()  # PDFium must not be called concurrently from different threads.
+
+
+def _usable_text(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and any(c.isalnum() for c in value)
+        and all(c.isprintable() or c.isspace() for c in value)
+        and "\ufffd" not in value
+    )
+
+
+def has_ocr_evidence(engine: str, text: Optional[str]) -> bool:
+    # Require the persisted preview to carry evidence for subsequent manual review.
+    return engine in (IMAGE_OCR, PDF_OCR) and _usable_text(text) and _usable_text(text[:800])
+
+
+def _recognize(image: Image.Image, timeout: float) -> str:
+    if not _HAS_PYTESSERACT or timeout <= 0:
+        return ""
     try:
-        reader = PdfReader(io.BytesIO(raw))
-        pages_text = [p.extract_text() or "" for p in reader.pages[:6]]
-        return "\n".join(pages_text).strip(), "pypdf"
+        result = pytesseract.image_to_string(image, timeout=timeout)
     except Exception:
-        return "", "pypdf-error"
+        # Missing binary, timeout and OCR failures must never yield positive evidence.
+        return ""
+    return result.strip() if _usable_text(result) else ""
+
+
+def _extract_pdf_text(raw: bytes) -> tuple[str, str]:
+    # Embedded text is not OCR. Render and recognize every page within the existing cap.
+    failure = ("", "pdf-ocr-unavailable")
+    if not _HAS_PYTESSERACT:
+        return failure
+    deadline = monotonic() + 15
+    pages = []
+    try:
+        import pypdfium2 as pdfium
+
+        with _PDF_LOCK, pdfium.PdfDocument(raw) as document:
+            if not 1 <= len(document) <= 6:
+                return failure
+            for index in range(len(document)):
+                page = document[index]
+                try:
+                    scale = min(3.0, 3000 / max(page.get_size()))
+                    bitmap = page.render(scale=scale)
+                    try:
+                        image = bitmap.to_pil().copy()
+                    finally:
+                        bitmap.close()
+                finally:
+                    page.close()
+                with image:
+                    text = _recognize(image, deadline - monotonic())
+                if not text:
+                    return failure
+                pages.append(text)
+    except Exception:
+        return failure
+    return "\n".join(pages), PDF_OCR
 
 
 def _analyze_image_forensics(raw: bytes) -> dict:
@@ -87,16 +144,8 @@ def _analyze_image_forensics(raw: bytes) -> dict:
                 grid_stds.append(float(np.std(patch)))
     noise_inconsistency = float(np.std(grid_stds) / max(1.0, np.mean(grid_stds))) if grid_stds else 0.0
 
-    # OCR attempt via pytesseract (graceful fallback if Tesseract binary missing)
-    ocr_text = ""
-    ocr_engine = "opencv-forensics"
-    if _HAS_PYTESSERACT:
-        try:
-            # Upscale slightly & threshold for cleaner OCR
-            ocr_text = pytesseract.image_to_string(pil_img).strip()
-            ocr_engine = "tesseract-ocr+opencv"
-        except Exception:
-            ocr_engine = "opencv-forensics (tesseract binary unavailable)"
+    ocr_text = _recognize(pil_img, timeout=15)
+    ocr_engine = IMAGE_OCR if ocr_text else "image-ocr-unavailable"
 
     return {
         "readable": True,
@@ -208,25 +257,10 @@ def verify_uploaded_document(
 
     if ext == "pdf":
         extracted_text, ocr_engine = _extract_pdf_text(raw_bytes)
-        if not extracted_text:
-            issues.append(
-                "Scanned or image-only PDF with no selectable text layer; OCR text verification could not extract fields."
-            )
-            return {
-                "status": "Unable to Verify",
-                "anomaly_score": round(min(1.0, anomaly_score + 0.1), 3),
-                "ocr_engine": ocr_engine,
-                "extracted_text_preview": "",
-                "issues": issues,
-            }
-        text_issues, text_penalty = _validate_extracted_text(doc_type, extracted_text, student_name)
-        issues.extend(text_issues)
-        anomaly_score = min(1.0, anomaly_score + text_penalty)
-
     elif ext in {"jpg", "jpeg", "png"}:
         forensics = _analyze_image_forensics(raw_bytes)
-        ocr_engine = forensics["ocr_engine"]
-        extracted_text = forensics["ocr_text"]
+        ocr_engine = forensics.get("ocr_engine") or "unknown"
+        extracted_text = forensics.get("ocr_text")
 
         if not forensics["readable"]:
             return {
@@ -246,7 +280,7 @@ def verify_uploaded_document(
                 "status": "Unable to Verify",
                 "anomaly_score": round(min(1.0, anomaly_score + 0.25), 3),
                 "ocr_engine": ocr_engine,
-                "extracted_text_preview": extracted_text[:600],
+                "extracted_text_preview": extracted_text[:600] if has_ocr_evidence(ocr_engine, extracted_text) else "",
                 "issues": issues,
             }
 
@@ -262,14 +296,6 @@ def verify_uploaded_document(
             )
             anomaly_score += 0.25
 
-        if extracted_text:
-            text_issues, text_penalty = _validate_extracted_text(doc_type, extracted_text, student_name)
-            issues.extend(text_issues)
-            anomaly_score = min(1.0, anomaly_score + text_penalty)
-        else:
-            issues.append(
-                "Visual image integrity checks completed; text-level OCR requires Tesseract binary or searchable PDF for full field parsing."
-            )
     else:
         return {
             "status": "Invalid",
@@ -279,6 +305,21 @@ def verify_uploaded_document(
             "issues": ["Unsupported file format. Only PDF, JPG, and PNG files are accepted."],
         }
 
+    # Evidence is mandatory regardless of how low the visual anomaly score is.
+    expected_engine = PDF_OCR if ext == "pdf" else IMAGE_OCR
+    if ocr_engine != expected_engine or not has_ocr_evidence(ocr_engine, extracted_text):
+        issues.append("No valid OCR result. Retry with a clear image or a PDF of up to six readable pages.")
+        return {
+            "status": "Unable to Verify",
+            "anomaly_score": round(min(1.0, anomaly_score), 3),
+            "ocr_engine": "pdf-ocr-unavailable" if ext == "pdf" else "image-ocr-unavailable",
+            "extracted_text_preview": "",
+            "issues": issues,
+        }
+
+    text_issues, text_penalty = _validate_extracted_text(doc_type, extracted_text, student_name)
+    issues.extend(text_issues)
+    anomaly_score += text_penalty
     anomaly_score = round(min(1.0, anomaly_score), 3)
 
     if any("expired" in i.lower() or "not detected" in i.lower() for i in issues) and anomaly_score >= 0.65:

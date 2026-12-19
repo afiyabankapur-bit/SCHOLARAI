@@ -14,6 +14,7 @@ from app.db.models import (
     StudentProfile,
     User,
 )
+from app.ocr_fraud.document_verifier import has_ocr_evidence
 from app.routers.profile import compute_completion
 from app.routers.scholarships import serialize_scholarship
 from app.schemas import (
@@ -213,6 +214,9 @@ def review_document(
     doc = db.query(DocumentVerification).filter(DocumentVerification.id == doc_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document record not found.")
+
+    if payload.decision == "Approved" and not has_ocr_evidence(doc.ocr_engine, doc.extracted_text_preview):
+        raise HTTPException(status_code=409, detail="Approval requires valid OCR evidence. Request a new scan.")
 
     doc.admin_decision = payload.decision
     doc.admin_notes = payload.notes
