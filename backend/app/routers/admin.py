@@ -10,6 +10,7 @@ from app.db.models import (
     Application,
     DocumentVerification,
     Notification,
+    SavedScholarship,
     Scholarship,
     StudentProfile,
     User,
@@ -179,7 +180,15 @@ def delete_scholarship(
     if not sch:
         raise HTTPException(status_code=404, detail="Scholarship not found.")
     name = sch.name
-    db.delete(sch)
+    # Check references in the DELETE itself so a stale admin view cannot
+    # cascade-delete student records created after the initial lookup.
+    removed = db.query(Scholarship).filter(
+        Scholarship.id == sch_id,
+        ~db.query(Application).filter(Application.scholarship_id == sch_id).exists(),
+        ~db.query(SavedScholarship).filter(SavedScholarship.scholarship_id == sch_id).exists(),
+    ).delete(synchronize_session=False)
+    if not removed:
+        raise HTTPException(status_code=409, detail="Scholarship is in use or has already been removed.")
     db.add(
         ActivityLog(
             user_id=admin_user.id,

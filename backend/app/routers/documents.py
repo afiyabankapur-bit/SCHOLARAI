@@ -13,7 +13,7 @@ from app.db.database import get_db
 from app.db.models import (
     ActivityLog, DocumentFingerprint, DocumentVerification, Notification, StudentProfile, User,
 )
-from app.ocr_fraud.document_verifier import DOC_LABELS, compute_sha256, verify_uploaded_document
+from app.ocr_fraud.document_verifier import DOC_LABELS, compute_sha256, redact_ocr_preview, verify_uploaded_document
 from app.schemas import ManualReviewRequest
 
 router = APIRouter(prefix="/api/documents", tags=["AI Document Verification"])
@@ -94,17 +94,21 @@ def list_documents(
 
 
 @router.post("/verify")
-async def verify_document(
+def verify_document(
     document_type: str = Form(...),
     ephemeral: bool = Form(default=False),
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    raw_bytes = await file.read()
+    # FastAPI runs sync routes in its worker pool, including blocking OCR.
+    if document_type not in DOC_LABELS:
+        raise HTTPException(status_code=400, detail="Unsupported document type.")
+    limit = 10 * 1024 * 1024
+    raw_bytes = file.file.read(limit + 1)
     if len(raw_bytes) == 0:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-    if len(raw_bytes) > 10 * 1024 * 1024:
+    if len(raw_bytes) > limit:
         raise HTTPException(status_code=400, detail="File size exceeds 10 MB limit.")
 
     filename = file.filename or "document.pdf"
@@ -145,7 +149,9 @@ async def verify_document(
         status=result["status"],
         anomaly_score=result["anomaly_score"],
         ocr_engine=result["ocr_engine"],
-        extracted_text_preview=result["extracted_text_preview"],
+        extracted_text_preview=(
+            redact_ocr_preview(result["extracted_text_preview"]) if ephemeral else result["extracted_text_preview"]
+        ),
         issues_json=json.dumps(result["issues"]),
         manual_review_requested=result["status"] in {"Suspicious", "Unable to Verify"},
     )

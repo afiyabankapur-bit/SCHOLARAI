@@ -19,6 +19,11 @@ from app.routers import admin, documents
 TEXT = "Student A University marks card semester grade 91"
 
 
+def ocr_data(text=TEXT, confidence=95):
+    words = text.split(" ")
+    return {"text": ["", *words], "conf": [-1, *([confidence] * len(words))]}
+
+
 def sample(fmt="PNG", pages=1):
     image = Image.new("RGB", (500, 350), "white")
     draw = ImageDraw.Draw(image)
@@ -62,7 +67,7 @@ class TesseractCommandTests(unittest.TestCase):
 class EvidenceTests(unittest.TestCase):
     def setUp(self):
         self.engine = Mock()
-        self.engine.image_to_string.return_value = TEXT
+        self.engine.image_to_data.return_value = ocr_data()
         self.enterContext(patch.object(verifier, "pytesseract", self.engine, create=True))
         self.enterContext(patch.object(verifier, "_HAS_PYTESSERACT", True))
         self.png = sample()
@@ -82,37 +87,37 @@ class EvidenceTests(unittest.TestCase):
         with patch.object(verifier, "_HAS_PYTESSERACT", False):
             self.assert_unverified(self.check())
             self.assert_unverified(self.check(sample("PDF"), "marks.pdf"))
-        self.engine.image_to_string.assert_not_called()
+        self.engine.image_to_data.assert_not_called()
 
     def test_ocr_exception_and_timeout(self):
         for failure in (FileNotFoundError(), RuntimeError("timeout")):
-            self.engine.image_to_string.side_effect = failure
+            self.engine.image_to_data.side_effect = failure
             self.assert_unverified(self.check())
 
     def test_invalid_results(self):
         for response in (None, False, 42, b"text", {}, [], "", "  \n\t", "...", "\x00marks", "\ufffd"):
             with self.subTest(response=response):
-                self.engine.image_to_string.return_value = response
+                self.engine.image_to_data.return_value = ocr_data(response) if isinstance(response, str) else response
                 self.assert_unverified(self.check())
 
     def test_image_success_and_duplicate_rejection(self):
         result = self.check()
-        self.engine.image_to_string.assert_called_once()
+        self.engine.image_to_data.assert_called_once()
         self.assertEqual(result["ocr_engine"], verifier.IMAGE_OCR)
         self.assertEqual(result["status"], "Verified")
         self.assertEqual(result["extracted_text_preview"], TEXT)
         self.assertEqual(self.check(duplicate=True)["status"], "Invalid")
-        self.engine.image_to_string.assert_called_once()
+        self.engine.image_to_data.assert_called_once()
 
     def test_pdf_renders_and_runs_ocr_per_page(self):
         result = self.check(sample("PDF", 2), "marks.pdf")
         self.assertEqual(result["ocr_engine"], verifier.PDF_OCR)
-        self.assertEqual(self.engine.image_to_string.call_count, 2)
+        self.assertEqual(self.engine.image_to_data.call_count, 2)
         self.assertEqual(result["status"], "Verified")
         self.assertEqual(result["extracted_text_preview"], TEXT + "\n" + TEXT)
 
     def test_pdf_incomplete_or_invalid(self):
-        self.engine.image_to_string.side_effect = [TEXT, "  "]
+        self.engine.image_to_data.side_effect = [ocr_data(), ocr_data("  ")]
         self.assert_unverified(self.check(sample("PDF", 2), "marks.pdf"))
         self.assert_unverified(self.check(b"broken", "marks.pdf"))
         self.assert_unverified(self.check(sample("PDF", 7), "marks.pdf"))
@@ -122,6 +127,89 @@ class EvidenceTests(unittest.TestCase):
             self.assert_unverified(self.check(b"pdf", "marks.pdf"))
         self.assertFalse(verifier.has_ocr_evidence("opencv-forensics", TEXT))
         self.assertFalse(verifier.has_ocr_evidence(verifier.IMAGE_OCR, "   "))
+
+    def test_sparse_evidence_all_types(self):
+        for kind in verifier.DOC_LABELS:
+            for text in ("X", "Student A", "marks " * 12, "1" * 50):
+                with self.subTest(kind=kind, text=text):
+                    self.assert_unverified(self.screen(kind, text))
+        self.assertFalse(verifier.has_ocr_evidence(verifier.IMAGE_OCR, "X"))
+
+    def screen(self, kind="marks_card", text=TEXT, owner="Student A"):
+        with patch.object(verifier, "_extract_pdf_text", return_value=(text, verifier.PDF_OCR)):
+            return verifier.verify_uploaded_document(
+                raw_bytes=b"fixture", filename="test.pdf", student_name=owner,
+                doc_type=kind, is_duplicate_hash=False,
+            )
+
+    def test_supported_document_evidence(self):
+        samples = {
+            "marks_card": TEXT,
+            "income_certificate": "Student A Annual income Rs 30000 Cert No RD123456 Valid till 01/01/2099",
+            "caste_certificate": "Student A Caste certificate category OBC",
+            "bonafide_certificate": "Student A enrolled at college Expires on 2099-01-01",
+            "bank_passbook": "Student A Savings bank IFSC SBIN0001234",
+            "aadhaar_support": "Student A Aadhaar XXXX XXXX 1234",
+            "disability_certificate": "Student A UDID Disability Certificate 45%",
+        }
+        for kind, text in samples.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(self.screen(kind, text)["status"], "Verified")
+
+    def test_low_or_missing_confidence(self):
+        for result in (ocr_data(confidence=20), ocr_data(confidence=-1), ocr_data(confidence=101),
+                       ocr_data(confidence="NaN"), {"text": [TEXT]}, {"text": [TEXT], "conf": []}):
+            self.engine.image_to_data.return_value = result
+            self.assert_unverified(self.check())
+        self.engine.image_to_data.side_effect = [ocr_data(), ocr_data(confidence=10)]
+        self.assert_unverified(self.check(sample("PDF", 2), "marks.pdf"))
+
+    def test_owner_must_match_whole_name(self):
+        wrong = "Applicant Name: Student B Parent: Student A university grade 91"
+        self.assertEqual(self.screen(text=wrong)["status"], "Unable to Verify")
+        for owner in ("Student B", "Stud", "", None):
+            result = self.screen(text=TEXT, owner=owner)
+            self.assertEqual(result["status"], "Unable to Verify")
+            self.assertEqual(result["anomaly_score"], 0.28)
+        self.assertEqual(self.screen(text=TEXT, owner="STUDENT  A.")["status"], "Verified")
+
+    def test_validity_uses_labeled_dates(self):
+        text = "Student A Bonafide Certificate enrolled in college "
+        for ending in ("Valid until 2001-12-31 other year 2099", "Expiry date: 01/01/2000",
+                       "Expires: illegible", "Valid till 31.02.2099", "2001 and 2099"):
+            with self.subTest(ending=ending):
+                result = self.screen("bonafide_certificate", text + ending)
+                self.assertEqual(result["status"], "Unable to Verify")
+                self.assertEqual(result["anomaly_score"], 0.32)
+        valid = self.screen("bonafide_certificate", text + "Founded 1901. Valid until 31/12/2099")
+        self.assertEqual(valid["status"], "Verified")
+
+    def test_issued_year_must_be_labeled(self):
+        from datetime import date
+
+        text = "Student A enrolled at university "
+        year = str(date.today().year)
+        self.assertEqual(self.screen("bonafide_certificate", text + "Class " + year)["status"],
+                         "Unable to Verify")
+        self.assertEqual(self.screen("bonafide_certificate", text + "Issued on 01/01/" + year)["status"],
+                         "Verified")
+
+    def test_type_specific_evidence(self):
+        for kind in verifier.DOC_LABELS:
+            with self.subTest(kind=kind):
+                result = self.screen(kind, "Student A unrelated statement about university history")
+                self.assertNotEqual(result["status"], "Verified")
+        self.assertEqual(self.screen("unknown", TEXT)["status"], "Invalid")
+
+    def test_image_header_and_decoder_failures(self):
+        self.assert_unverified(self.check(sample("JPEG"), "misnamed.png"))
+        self.assert_unverified(self.check(b"broken"))
+        with patch.object(verifier, "MAX_IMAGE_PIXELS", 1), patch.object(verifier.cv2, "imdecode") as decode:
+            self.assert_unverified(self.check())
+            decode.assert_not_called()
+        with patch.object(verifier.cv2, "imdecode", side_effect=verifier.cv2.error("decode")):
+            self.assert_unverified(self.check())
+        self.engine.image_to_data.assert_not_called()
 
     def test_legacy_image_report_preserves_forensics_and_stored_evidence(self):
         from datetime import datetime
@@ -141,7 +229,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(report["status"], row.status)
         self.assertEqual(row.ocr_engine, legacy)
         self.assertFalse(verifier.has_ocr_evidence(report["ocr_engine"], report["extracted_text_preview"]))
-        self.engine.image_to_string.assert_not_called()
+        self.engine.image_to_data.assert_not_called()
 
     def test_upload_and_admin_review_contract(self):
         engine = create_engine("sqlite://", poolclass=StaticPool,
@@ -163,14 +251,19 @@ class EvidenceTests(unittest.TestCase):
         app.dependency_overrides[require_admin] = lambda: User(id=2, role="admin")
         client = self.enterContext(TestClient(app))
 
-        def upload(raw):
+        invalid = client.post("/api/documents/verify",
+            data={"document_type": "unsupported"},
+            files={"file": ("marks.png", self.png, "image/png")})
+        self.assertEqual(invalid.status_code, 400)
+
+        def upload(raw, filename="marks.png"):
             response = client.post("/api/documents/verify",
                 data={"document_type": "marks_card", "ephemeral": "true"},
-                files={"file": ("marks.png", raw, "image/png")})
+                files={"file": (filename, raw, "image/jpeg" if filename.endswith(".jpg") else "image/png")})
             self.assertEqual(response.status_code, 200)
             return response.json()
 
-        self.engine.image_to_string.return_value = None
+        self.engine.image_to_data.return_value = None
         result = upload(self.png)
         self.assert_unverified(result)
         self.assertTrue(result["manual_review_requested"])
@@ -182,11 +275,13 @@ class EvidenceTests(unittest.TestCase):
             self.assertIsNone(row.admin_decision)
         self.assertEqual(client.post(url, json={"decision": "Rejected"}).json()["status"], "Invalid")
 
-        self.engine.image_to_string.return_value = TEXT
+        self.engine.image_to_data.return_value = ocr_data(TEXT + " ID 1234 5678 9012")
         # Use a different scan for the evidence-backed approval case.
-        second = upload(sample("JPEG"))
+        second = upload(sample("JPEG"), "marks.jpg")
         self.assertEqual(set(second), set(result))
         self.assertTrue(second["extracted_text_preview"])
+        self.assertNotIn("1234", second["extracted_text_preview"])
+        self.assertIn("9012", second["extracted_text_preview"])
         url = "/api/admin/documents/{}/review".format(second["id"])
         client.post("/api/documents/{}/manual-review".format(second["id"]),
                     json={"reason": "Check OCR evidence"}).raise_for_status()

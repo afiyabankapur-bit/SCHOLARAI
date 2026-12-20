@@ -378,10 +378,20 @@ SAMPLE_SCHOLARSHIPS = [
 
 
 def seed_database(db: Session):
+    """Explicit catalog provisioning, invoked automatically only in isolated demo mode."""
+    try:
+        _populate_catalog(db)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+
+def _populate_catalog(db: Session):
     if db.query(Scholarship).count() == 0:
         for item in SAMPLE_SCHOLARSHIPS:
             db.add(Scholarship(**item))
-        db.commit()
+        db.flush()
 
     if not DEMO_MODE:
         return
@@ -400,8 +410,7 @@ def seed_database(db: Session):
             is_active=True,
         )
         db.add(admin)
-        db.commit()
-        db.refresh(admin)
+        db.flush()
 
     # Ensure demo student exists
     student = db.query(User).filter(User.email == DEMO_STUDENT).first()
@@ -417,8 +426,7 @@ def seed_database(db: Session):
             is_active=True,
         )
         db.add(student)
-        db.commit()
-        db.refresh(student)
+        db.flush()
 
         profile = StudentProfile(
             user_id=student.id,
@@ -441,7 +449,6 @@ def seed_database(db: Session):
             institution_type="Government",
         )
         db.add(profile)
-        db.commit()
 
         # Add initial demo notifications & bookmark/tracker
         first_sch = db.query(Scholarship).first()
@@ -491,4 +498,3 @@ def seed_database(db: Session):
                     details="Initialized SCHOLARAI demo student profile, 18 scholarships, and smart reminders.",
                 )
             )
-            db.commit()

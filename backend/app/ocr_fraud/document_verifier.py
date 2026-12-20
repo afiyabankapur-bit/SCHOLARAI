@@ -51,6 +51,9 @@ def compute_sha256(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+# Screening thresholds, independent of the visual anomaly score.
+MIN_PAGE_CONFIDENCE = 60
+MAX_IMAGE_PIXELS = 16_000_000
 IMAGE_OCR = "tesseract-ocr+opencv"
 IMAGE_OCR_NO_RESULT = "image-ocr-no-result"
 PDF_OCR = "tesseract-ocr+pdfium"
@@ -66,22 +69,58 @@ def _usable_text(value: object) -> bool:
     )
 
 
+def _readable_preview(text: Optional[str]) -> bool:
+    if not _usable_text(text):
+        return False
+    tokens = re.findall(r"[^\W_]+", text[:800].casefold())
+    return len(set(tokens)) >= 3 and sum(map(len, tokens)) >= 12
+
+
 def has_ocr_evidence(engine: str, text: Optional[str]) -> bool:
-    # Require the persisted preview to carry evidence for subsequent manual review.
-    return engine in (IMAGE_OCR, PDF_OCR) and _usable_text(text) and _usable_text(text[:800])
+    return engine in (IMAGE_OCR, PDF_OCR) and _readable_preview(text)
+
+
+def _sufficient_text(text: Optional[str]) -> bool:
+    return _readable_preview(text) and len(" ".join(text.split())) >= 25
+
+
+def redact_ocr_preview(text: str) -> str:
+    # Mask long numeric identifiers only after validation, never in evidence used for scoring.
+    return re.sub(r"(?<!\d)(?:\d[ -]?){7,}\d(?!\d)", lambda m: "********" + re.sub(r"\D", "", m[0])[-4:], text)
 
 
 def _recognize(image: Image.Image, timeout: float) -> str:
     if not _HAS_PYTESSERACT or timeout <= 0:
         return ""
     try:
-        result = pytesseract.image_to_string(image, timeout=timeout)
+        # Use words and confidence from the same recognition pass. Blank layout
+        # rows carry -1 in Tesseract TSV and are not recognized words.
+        data = pytesseract.image_to_data(image, output_type="dict", timeout=timeout)
+        if not isinstance(data, dict) or not all(isinstance(data.get(k), list) for k in ("text", "conf")):
+            return ""
+        if len(data["text"]) != len(data["conf"]):
+            return ""
+        words, scores = [], []
+        for word, confidence in zip(data["text"], data["conf"]):
+            if not isinstance(word, str):
+                return ""
+            if not word.strip():
+                continue
+            score = float(confidence)
+            if not 0 <= score <= 100:
+                return ""
+            words.append(word.strip())
+            if any(c.isalnum() for c in word):
+                scores.append(score)
+        if not scores or sum(scores) / len(scores) < MIN_PAGE_CONFIDENCE:
+            return ""
+        result = " ".join(words)
     except Exception as e:
         import traceback
         traceback.print_exc()
         # Missing binary, timeout and OCR failures must never yield positive evidence.
         return ""
-    return result.strip() if _usable_text(result) else ""
+    return result if _sufficient_text(result) else ""
 
 
 def _extract_pdf_text(raw: bytes) -> tuple[str, str]:
@@ -120,7 +159,7 @@ def _extract_pdf_text(raw: bytes) -> tuple[str, str]:
     return "\n".join(pages), PDF_OCR
 
 
-def _analyze_image_forensics(raw: bytes) -> dict:
+def _analyze_image_forensics(raw: bytes, ext: str) -> dict:
     """
     Runs OpenCV + Pillow preliminary visual forensic checks:
     - Blur / Sharpness via Laplacian variance
@@ -128,6 +167,13 @@ def _analyze_image_forensics(raw: bytes) -> dict:
     - Block-wise brightness / noise inconsistency (potential splice/text paste)
     - Optional Tesseract OCR if binary is present
     """
+    # Check the header before allocating OpenCV and ELA buffers.
+    with Image.open(io.BytesIO(raw), formats=("PNG", "JPEG")) as source:
+        if source.format != ("PNG" if ext == "png" else "JPEG"):
+            raise ValueError("Image format does not match the extension.")
+        if source.width * source.height > MAX_IMAGE_PIXELS:
+            raise ValueError("Image exceeds the pixel budget.")
+        pil_img = source.convert("RGB")
     np_arr = np.frombuffer(raw, np.uint8)
     img_cv = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
     if img_cv is None:
@@ -146,7 +192,6 @@ def _analyze_image_forensics(raw: bytes) -> dict:
     blur_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
     # Error Level Analysis (ELA)
-    pil_img = Image.open(io.BytesIO(raw)).convert("RGB")
     buf = io.BytesIO()
     pil_img.save(buf, format="JPEG", quality=90)
     buf.seek(0)
@@ -184,64 +229,98 @@ def _analyze_image_forensics(raw: bytes) -> dict:
     }
 
 
+_DATE = r"(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4})"
+_EXPIRY = re.compile(
+    r"\b(?:valid\s+(?:up\s*to|until|till|through|to)|expir(?:y|ation|es|ed)(?:\s+(?:date|on))?|date of expiry)\b"
+    rf"\s*[:\-]?\s*{_DATE}?\b", re.IGNORECASE,
+)
+_ISSUE = re.compile(rf"\b(?:date of issue|issue date|issued(?: on)?)\s*[:\-]?\s*{_DATE}\b", re.IGNORECASE)
+
+
+def _document_date(label: re.Match):
+    raw = (label.group(1) or "").replace("/", "-").replace(".", "-")
+    try:
+        fmt = "%Y-%m-%d" if len(raw.split("-")[0]) == 4 else "%d-%m-%Y"
+        return datetime.strptime(raw, fmt).date()
+    except ValueError:
+        return None
+
+
+def _validity_issue(doc_type: str, text: str) -> Optional[str]:
+    today = datetime.now().date()
+    expiries = [_document_date(m) for m in _EXPIRY.finditer(text)]
+    if any(expiry and expiry < today for expiry in expiries):
+        return "The document has an expired validity date. Check the original."
+    if None in expiries or len(set(expiries)) > 1:
+        return "The expiry date could not be confirmed. Check the original."
+    if not expiries and doc_type in {"income_certificate", "bonafide_certificate"}:
+        # A year elsewhere on the page is not proof of expiry or renewal.
+        issued = _ISSUE.search(text)
+        date = _document_date(issued) if issued else None
+        if not date or date > today or date.year < today.year - 2:
+            return "Confirm the issue and validity dates before accepting this certificate."
+    return None
+
+
 def _validate_extracted_text(
     doc_type: str, text: str, student_name: Optional[str]
 ) -> tuple[list[str], float]:
     issues: list[str] = []
     penalty = 0.0
-    low_text = text.lower()
+    low_text = text.casefold()
 
-    if len(text.strip()) < 25:
-        return [
-            "Very little machine-readable text extracted; ensure document is clear or contains selectable text."
-        ], 0.15
+    # Require the full name, including initials, rather than a shared surname.
+    def normalized(value: str) -> str:
+        return " ".join(re.findall(r"[^\W_]+", value.casefold()))
 
-    # Name consistency check
-    if student_name:
-        tokens = [t.lower() for t in student_name.split() if len(t) >= 3]
-        if tokens and not any(tok in low_text for tok in tokens):
-            issues.append(
-                f"Applicant name matching '{student_name}' was not clearly detected in extracted text — verify ownership."
-            )
-            penalty += 0.28
+    name = normalized(student_name or "")
+    # An explicit applicant label takes precedence over a parent or signatory.
+    applicant = re.search(r"\b(?:student|applicant|candidate)(?:'s)?\s+name\s*[:\-]?\s*", low_text)
+    if not applicant:
+        applicant = re.search(r"\bname\s*[:\-]\s*", low_text)
+    if applicant:
+        owner_matches = (normalized(low_text[applicant.end():]) + " ").startswith(name + " ")
+    else:
+        owner_matches = f" {name} " in f" {normalized(text)} "
+    if len(name) < 2 or not owner_matches:
+        issues.append("Applicant name could not be confirmed. Check document ownership.")
+        penalty += 0.28
 
-    # Expiry / Year check
-    years = [int(y) for y in re.findall(r"\b(20\d{2})\b", text)]
-    current_year = datetime.now().year
-    if doc_type in {"income_certificate", "bonafide_certificate"} and years:
-        latest_year = max(years)
-        if latest_year < current_year - 2:
-            issues.append(
-                f"Latest detected year ({latest_year}) may indicate an expired {DOC_LABELS.get(doc_type, doc_type)}."
-            )
-            penalty += 0.32
+    validity = _validity_issue(doc_type, text)
+    if validity:
+        issues.append(validity)
+        penalty += 0.32
 
     # Document-specific required fields
     if doc_type == "income_certificate":
-        if not any(k in low_text for k in ["income", "rupees", "rs", "₹", "annual", "tahsildar", "tehsildar", "revenue"]):
-            issues.append("Expected Income Certificate keywords (annual income / issuing authority) not detected.")
+        if not re.search(r"\bincome\b[^\d]{0,32}\d", low_text):
+            issues.append("Expected income declaration not detected.")
             penalty += 0.35
-        if not re.search(r"[A-Z0-9/-]{6,}", text):
+        if not re.search(
+            r"\b(?:cert(?:ificate)?|ref(?:erence)?|rd)\s*(?:no\.?|number|id)?\s*[:#-]?\s*"
+            r"(?=[a-z0-9/-]*\d)[a-z0-9/-]{6,}\b", low_text
+        ):
             issues.append("Certificate / Reference number format not clearly detected.")
             penalty += 0.20
 
     elif doc_type == "caste_certificate":
-        if not any(k in low_text for k in ["caste", "category", "obc", "sc", "st", "ews", "backward", "tehsildar"]):
+        if not re.search(r"\b(?:obc|sc|st|ews|scheduled caste|scheduled tribe|backward class)\b", low_text):
             issues.append("Expected Caste/Category Certificate fields not detected.")
             penalty += 0.35
 
     elif doc_type == "aadhaar_support":
-        if not re.search(r"(\d{4}\s?\d{4}\s?\d{4}|xxxx\s?xxxx\s?\d{4}|\d{16})", low_text):
+        if not re.search(r"\b(?:\d{4}\s?\d{4}\s?\d{4}|xxxx\s?xxxx\s?\d{4}|\d{16})\b", low_text):
             issues.append("Valid 12-digit / masked Aadhaar or 16-digit VID pattern not detected.")
             penalty += 0.40
 
     elif doc_type == "marks_card":
-        if not any(k in low_text for k in ["marks", "grade", "cgpa", "percentage", "university", "board", "result", "semester"]):
-            issues.append("Academic marksheet keywords (marks, CGPA, board/university) not detected.")
+        if not (re.search(r"\b(?:marks(?:heet|card)?|grades?|cgpa|percentage|result)\b", low_text)
+                and re.search(r"\b\d{1,3}(?:\.\d+)?\b|\bgrade\s*[:\-]?\s*[a-f]\b", low_text)):
+            issues.append("Academic marks or grade evidence not detected.")
             penalty += 0.35
 
     elif doc_type == "bonafide_certificate":
-        if not any(k in low_text for k in ["bonafide", "student", "studying", "college", "university", "institute", "principal"]):
+        if not re.search(r"\b(?:bona\s*fide|studying|enrolled|enrolment|enrollment)\b", low_text):
             issues.append("Bonafide enrollment confirmation terms not detected.")
             penalty += 0.35
 
@@ -251,7 +330,8 @@ def _validate_extracted_text(
             penalty += 0.35
 
     elif doc_type == "disability_certificate":
-        if not any(k in low_text for k in ["disability", "udid", "medical", "benchmark", "%"]):
+        if not (re.search(r"\b(?:disability|udid|disabled)\b", low_text)
+                and re.search(r"\b(?:100|\d{1,2})\s*%|\budid\s*[:#-]?\s*[a-z0-9]{6,}\b", low_text)):
             issues.append("Expected UDID / Disability percentage fields not detected.")
             penalty += 0.35
 
@@ -280,13 +360,20 @@ def verify_uploaded_document(
             "issues": ["This document has already been submitted."],
         }
 
+    if doc_type not in DOC_LABELS:
+        return {"status": "Invalid", "anomaly_score": 1.0, "ocr_engine": "format-validator",
+                "extracted_text_preview": "", "issues": ["Unsupported document type."]}
+
     extracted_text = ""
     ocr_engine = "unknown"
 
     if ext == "pdf":
         extracted_text, ocr_engine = _extract_pdf_text(raw_bytes)
     elif ext in {"jpg", "jpeg", "png"}:
-        forensics = _analyze_image_forensics(raw_bytes)
+        try:
+            forensics = _analyze_image_forensics(raw_bytes, ext)
+        except (OSError, ValueError, SyntaxError, OverflowError, Image.DecompressionBombError, cv2.error):
+            forensics = {"readable": False, "ocr_engine": "opencv-decode-failed"}
         ocr_engine = forensics.get("ocr_engine") or "unknown"
         extracted_text = forensics.get("ocr_text")
 
@@ -296,7 +383,7 @@ def verify_uploaded_document(
                 "anomaly_score": 0.5,
                 "ocr_engine": ocr_engine,
                 "extracted_text_preview": "",
-                "issues": ["Uploaded image could not be decoded. Please upload a valid JPG, PNG, or PDF."],
+                "issues": ["Upload a valid JPG or PNG matching its extension and no larger than 16 megapixels."],
             }
 
         w, h = forensics["resolution"]
@@ -335,7 +422,7 @@ def verify_uploaded_document(
 
     # Evidence is mandatory regardless of how low the visual anomaly score is.
     expected_engine = PDF_OCR if ext == "pdf" else IMAGE_OCR
-    if ocr_engine != expected_engine or not has_ocr_evidence(ocr_engine, extracted_text):
+    if ocr_engine != expected_engine or not _sufficient_text(extracted_text):
         issues.append("No valid OCR result. Retry with a clear image or a PDF of up to six readable pages.")
         return {
             "status": "Unable to Verify",
@@ -354,6 +441,9 @@ def verify_uploaded_document(
         status = "Invalid"
     elif anomaly_score >= 0.35:
         status = "Suspicious"
+    elif text_issues:
+        # A low anomaly score cannot resolve missing ownership or validity evidence.
+        status = "Unable to Verify"
     elif not issues:
         status = "Verified"
         issues = [

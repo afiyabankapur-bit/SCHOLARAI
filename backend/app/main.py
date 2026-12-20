@@ -1,9 +1,13 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 
-from app.core.config import settings
-from app.db.database import ACTIVE_DB_BACKEND, Base, SessionLocal, engine
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.core.config import DEMO_MODE, settings
+from app.db.database import ACTIVE_DB_BACKEND, SessionLocal, engine
+from app.db.integrity import initialize_schema
 from app.db.seed import seed_database
 from app.routers import (
     admin,
@@ -21,14 +25,11 @@ from app.routers import (
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    Base.metadata.create_all(bind=engine)
-    applications.ensure_application_index(engine)
-    db = SessionLocal()
-    try:
+    initialize_schema(engine)
+    with SessionLocal() as db:
         documents.import_existing_fingerprints(db)
-        seed_database(db)
-    finally:
-        db.close()
+        if DEMO_MODE:
+            seed_database(db)
     yield
 
 
@@ -61,6 +62,11 @@ app.include_router(contact.router)
 
 @app.get("/api/health")
 def health_check():
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except SQLAlchemyError:
+        raise HTTPException(status_code=503, detail="Database unavailable.") from None
     return {
         "status": "ok",
         "service": "SCHOLARAI",

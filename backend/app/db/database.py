@@ -1,7 +1,7 @@
 import atexit
 import logging
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import declarative_base, sessionmaker
@@ -24,6 +24,20 @@ def _ensure_development_database(url):
             )
     finally:
         server.dispose()
+
+
+def _sqlite_foreign_keys(connection, _):
+    # SQLite ignores changes to foreign_keys inside an open transaction.
+    previous = getattr(connection, "autocommit", None)
+    if previous is not None:
+        connection.autocommit = True
+    try:
+        connection.execute("PRAGMA foreign_keys = ON")
+        if connection.execute("PRAGMA foreign_keys").fetchone() != (1,):
+            raise RuntimeError("SQLite foreign key enforcement is unavailable.")
+    finally:
+        if previous is not None:
+            connection.autocommit = previous
 
 
 def _create_engine(mode, db_url):
@@ -51,13 +65,15 @@ def _create_engine(mode, db_url):
             if mode == "development":
                 _ensure_development_database(url)
             candidate = create_engine(
-                url, connect_args={"connect_timeout": 3}, pool_pre_ping=True, pool_recycle=1800
+                url, connect_args={"connect_timeout": 3, "init_command": "SET SESSION foreign_key_checks=1"},
+                pool_pre_ping=True, pool_recycle=1800, pool_timeout=5,
             )
         else:
             options = {"connect_args": {"check_same_thread": False}}
             if url.database in (None, "", ":memory:"):
                 options["poolclass"] = StaticPool
             candidate = create_engine(url, **options)
+            event.listen(candidate, "connect", _sqlite_foreign_keys)
 
         with candidate.connect() as conn:
             conn.execute(text("SELECT 1"))
@@ -85,5 +101,8 @@ def get_db():
     db = SessionLocal()
     try:
         yield db
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()

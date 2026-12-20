@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS applications (
   application_reference VARCHAR(100) NULL,
   notes TEXT NULL,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX ix_applications_user_updated_at (user_id, updated_at),
   UNIQUE INDEX uq_application_user_sch (user_id, scholarship_id),
   CONSTRAINT fk_app_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
   CONSTRAINT fk_app_sch FOREIGN KEY (scholarship_id) REFERENCES scholarships(id) ON DELETE CASCADE
@@ -109,6 +110,7 @@ CREATE TABLE IF NOT EXISTS document_verifications (
   admin_decision VARCHAR(40) NULL,
   admin_notes TEXT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX ix_document_verifications_user_created_at (user_id, created_at),
   CONSTRAINT fk_doc_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
@@ -120,6 +122,7 @@ CREATE TABLE IF NOT EXISTS notifications (
   message TEXT NOT NULL,
   is_read BOOLEAN NOT NULL DEFAULT FALSE,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX ix_notifications_user_created_at (user_id, created_at),
   CONSTRAINT fk_notif_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
@@ -130,6 +133,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   text TEXT NOT NULL,
   provider VARCHAR(40) NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX ix_chat_messages_user_id (user_id, id),
   CONSTRAINT fk_chat_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 

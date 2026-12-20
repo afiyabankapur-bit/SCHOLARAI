@@ -16,6 +16,12 @@ DEMO_EMAILS = frozenset((DEMO_ADMIN, DEMO_STUDENT))
 APP_MODE = os.getenv("SCHOLARAI_MODE", "").strip().lower() or "production"
 DEMO_MODE = APP_MODE == "demo"
 
+_jwt_secret = "" if DEMO_MODE else os.getenv("JWT_SECRET_KEY", "")
+if not _jwt_secret.strip():
+    if APP_MODE == "production":
+        raise RuntimeError("JWT_SECRET_KEY is required in production. Set it in the environment or backend/.env.")
+    _jwt_secret = secrets.token_urlsafe(48)
+
 # Never point a public demo at the configured database or existing uploads.
 _demo_dir = TemporaryDirectory(prefix="scholarai-demo-", ignore_cleanup_errors=True) if DEMO_MODE else None
 DATA_DIR = Path(_demo_dir.name) if _demo_dir else BASE_DIR
@@ -41,10 +47,7 @@ class Settings:
         f"sqlite:///{(DATA_DIR / 'scholarai.db').as_posix()}"
         if DEMO_MODE else os.getenv("DATABASE_URL", "").strip()
     )
-    JWT_SECRET_KEY: str = secrets.token_urlsafe(48) if DEMO_MODE else os.getenv(
-        "JWT_SECRET_KEY",
-        "scholarai-dev-jwt-secret-change-in-production-2026",
-    )
+    JWT_SECRET_KEY: str = _jwt_secret
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 3  # 3 days
     DOCUMENT_ENCRYPTION_KEY: str = (

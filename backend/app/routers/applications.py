@@ -1,11 +1,13 @@
+from datetime import timedelta
+
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import inspect
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.security import get_current_user
 from app.db.database import get_db
-from app.db.models import ActivityLog, Application, Scholarship, User, application_identity
+from app.db.integrity import ensure_index
+from app.db.models import ActivityLog, Application, Scholarship, User, application_identity, utc_now
 from app.schemas import ApplicationCreateRequest, ApplicationUpdateRequest
 
 router = APIRouter(prefix="/api/applications", tags=["Application Tracker"])
@@ -24,17 +26,7 @@ NEXT = {
 
 
 def ensure_application_index(engine):
-    # create_all skips indexes on existing tables. Never discard duplicate history.
-    try:
-        application_identity.create(engine, checkfirst=True)
-    except SQLAlchemyError as exc:
-        # Another startup worker may have created it between check and DDL.
-        if not any(i["name"] == application_identity.name and i["unique"]
-                   for i in inspect(engine).get_indexes("applications")):
-            raise RuntimeError(
-                "Cannot enforce one application per student and scholarship. "
-                "Check existing duplicate records and index permissions."
-            ) from exc
+    ensure_index(engine, application_identity)
 
 
 def _serialize_app(app_row: Application, sch: Scholarship | None) -> dict:
@@ -87,18 +79,23 @@ def _apply_edit(db, row, sch, payload, *, tracking=False):
     if expected is not None and expected != row.updated_at.isoformat():
         raise conflict
 
-    # Compare the original values too: MySQL DATETIME can have second precision.
+    # The API uses updated_at as its edit version. Legacy MySQL DATETIME
+    # rounds to seconds, so ensure a second edit cannot reuse the same version.
+    if db.get_bind().dialect.name == "mysql":
+        now = utc_now().replace(tzinfo=None, microsecond=0)
+        values["updated_at"] = max(now, row.updated_at + timedelta(seconds=1))
+
     target = db.query(Application).filter_by(
         id=row.id, user_id=row.user_id, scholarship_id=row.scholarship_id
     )
     changed = target.filter_by(
-        status=row.status, application_date=row.application_date,
+        updated_at=row.updated_at, status=row.status, application_date=row.application_date,
         application_reference=row.application_reference, notes=row.notes,
     ).update(values, synchronize_session=False)
     if not changed:
         db.rollback()
         latest = target.populate_existing().first()
-        if latest and all(getattr(latest, key) == value for key, value in values.items()):
+        if latest and all(getattr(latest, key) == values[key] for key in values if key != "updated_at"):
             return _serialize_app(latest, sch)
         raise conflict
 

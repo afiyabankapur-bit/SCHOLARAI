@@ -205,3 +205,12 @@ class ContactInquiry(Base):
     email = Column(String(190), nullable=False)
     message = Column(Text, nullable=False)
     created_at = Column(DateTime, default=utc_now, nullable=False)
+
+
+# Ordered per-user history queries. Also installed on pre-existing tables at startup.
+history_indexes = (
+    Index("ix_applications_user_updated_at", Application.user_id, Application.updated_at),
+    Index("ix_document_verifications_user_created_at", DocumentVerification.user_id, DocumentVerification.created_at),
+    Index("ix_notifications_user_created_at", Notification.user_id, Notification.created_at),
+    Index("ix_chat_messages_user_id", ChatMessage.user_id, ChatMessage.id),
+)
