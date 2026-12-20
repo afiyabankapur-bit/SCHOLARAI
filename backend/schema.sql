@@ -82,8 +82,14 @@ CREATE TABLE IF NOT EXISTS applications (
   application_reference VARCHAR(100) NULL,
   notes TEXT NULL,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE INDEX uq_application_user_sch (user_id, scholarship_id),
   CONSTRAINT fk_app_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
   CONSTRAINT fk_app_sch FOREIGN KEY (scholarship_id) REFERENCES scholarships(id) ON DELETE CASCADE
+);
+
+-- Hash-only replay protection survives document deletion. Startup imports legacy hashes.
+CREATE TABLE IF NOT EXISTS document_fingerprints (
+  file_hash VARCHAR(64) PRIMARY KEY
 );
 
 CREATE TABLE IF NOT EXISTS document_verifications (
@@ -125,6 +131,24 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   provider VARCHAR(40) NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT fk_chat_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS chat_states (
+  user_id INT PRIMARY KEY,
+  enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  active VARCHAR(32),
+  expires DATETIME,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS chat_receipts (
+  user_id INT NOT NULL,
+  request_id VARCHAR(36) NOT NULL,
+  fingerprint VARCHAR(64) NOT NULL,
+  reply_id INT NOT NULL,
+  PRIMARY KEY (user_id, request_id),
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  FOREIGN KEY (reply_id) REFERENCES chat_messages(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS activity_logs (

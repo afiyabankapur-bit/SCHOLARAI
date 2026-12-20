@@ -1,5 +1,5 @@
-from typing import Optional
-from pydantic import BaseModel, Field
+from typing import Literal, Optional
+from pydantic import BaseModel, Field, StrictBool, field_validator
 
 
 class RegisterRequest(BaseModel):
@@ -55,16 +55,22 @@ class ManualReviewRequest(BaseModel):
     reason: Optional[str] = ""
 
 
+ApplicationStatus = Literal[
+    "Not Applied", "Application Started", "Submitted", "Under Review", "Approved", "Rejected"
+]
+
+
 class ApplicationCreateRequest(BaseModel):
     scholarship_id: int
-    status: str = "Application Started"
+    status: ApplicationStatus = "Application Started"
     application_date: Optional[str] = None
     application_reference: Optional[str] = ""
     notes: Optional[str] = ""
 
 
 class ApplicationUpdateRequest(BaseModel):
-    status: str
+    status: ApplicationStatus
+    expected_updated_at: Optional[str] = None
     application_date: Optional[str] = None
     application_reference: Optional[str] = ""
     notes: Optional[str] = ""
@@ -72,7 +78,20 @@ class ApplicationUpdateRequest(BaseModel):
 
 class ChatbotAskRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=1500)
-    use_profile_context: bool = True
+    use_profile_context: StrictBool = False
+    request_id: Optional[str] = Field(None, pattern=r"^[a-f0-9-]{32,36}$")
+
+    @field_validator("message")
+    @classmethod
+    def validate_message(cls, value):
+        value = value.strip()
+        if not any(c.isprintable() and not c.isspace() for c in value) or "\x00" in value:
+            raise ValueError("Please enter a readable question.")
+        return value
+
+
+class ChatbotConsent(BaseModel):
+    enabled: StrictBool
 
 
 class ScholarshipWriteRequest(BaseModel):

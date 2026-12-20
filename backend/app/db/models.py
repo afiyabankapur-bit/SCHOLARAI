@@ -5,6 +5,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -112,6 +113,18 @@ class Application(Base):
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
 
 
+application_identity = Index(
+    "uq_application_user_sch", Application.user_id, Application.scholarship_id, unique=True
+)
+
+
+class DocumentFingerprint(Base):
+    """A committed SHA-256 remains spent even after the document itself is removed."""
+    __tablename__ = "document_fingerprints"
+
+    file_hash = Column(String(64), primary_key=True)
+
+
 class DocumentVerification(Base):
     __tablename__ = "document_verifications"
 
@@ -154,6 +167,24 @@ class ChatMessage(Base):
     text = Column(Text, nullable=False)
     provider = Column(String(40), nullable=True)
     created_at = Column(DateTime, default=utc_now, nullable=False)
+
+
+class ChatState(Base):
+    __tablename__ = "chat_states"
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    enabled = Column(Boolean, nullable=False, default=False)
+    active = Column(String(32))
+    expires = Column(DateTime)
+
+
+class ChatReceipt(Base):
+    __tablename__ = "chat_receipts"
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    request_id = Column(String(36), primary_key=True)
+    fingerprint = Column(String(64), nullable=False)
+    reply_id = Column(Integer, ForeignKey("chat_messages.id", ondelete="CASCADE"), nullable=False)
 
 
 class ActivityLog(Base):

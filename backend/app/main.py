@@ -22,8 +22,10 @@ from app.routers import (
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     Base.metadata.create_all(bind=engine)
+    applications.ensure_application_index(engine)
     db = SessionLocal()
     try:
+        documents.import_existing_fingerprints(db)
         seed_database(db)
     finally:
         db.close()

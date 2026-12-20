@@ -32,6 +32,33 @@ def sample(fmt="PNG", pages=1):
     return stream.getvalue()
 
 
+class TesseractCommandTests(unittest.TestCase):
+    def test_environment_precedence(self):
+        with patch.dict("os.environ", TESSERACT_CMD=" custom ", TESSERACT_PATH="/opt/tesseract"), \
+                patch("sys.platform", "win32"), patch("os.path.isfile") as exists:
+            self.assertEqual(verifier._tesseract_command(), "custom")
+            with patch.dict("os.environ", TESSERACT_CMD=" "):
+                self.assertEqual(verifier._tesseract_command(), "/opt/tesseract")
+            exists.assert_not_called()
+
+    def test_windows_installation_or_path(self):
+        exe = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+        with patch.dict("os.environ", TESSERACT_CMD="", TESSERACT_PATH=""), \
+                patch("sys.platform", "win32"), patch("os.path.isfile", return_value=True) as exists:
+            self.assertEqual(verifier._tesseract_command(), exe)
+            exists.assert_called_once_with(exe)
+            exists.return_value = False
+            self.assertEqual(verifier._tesseract_command(), "tesseract")
+
+    def test_linux_and_macos_use_path(self):
+        for platform in ("linux", "darwin"):
+            with self.subTest(platform=platform), patch("sys.platform", platform), \
+                    patch.dict("os.environ", TESSERACT_CMD="", TESSERACT_PATH=""), \
+                    patch("os.path.isfile") as exists:
+                self.assertEqual(verifier._tesseract_command(), "tesseract")
+                exists.assert_not_called()
+
+
 class EvidenceTests(unittest.TestCase):
     def setUp(self):
         self.engine = Mock()
@@ -68,15 +95,18 @@ class EvidenceTests(unittest.TestCase):
                 self.engine.image_to_string.return_value = response
                 self.assert_unverified(self.check())
 
-    def test_image_success_and_duplicate_scoring(self):
+    def test_image_success_and_duplicate_rejection(self):
         result = self.check()
         self.engine.image_to_string.assert_called_once()
+        self.assertEqual(result["ocr_engine"], verifier.IMAGE_OCR)
         self.assertEqual(result["status"], "Verified")
         self.assertEqual(result["extracted_text_preview"], TEXT)
-        self.assertEqual(self.check(duplicate=True)["status"], "Suspicious")
+        self.assertEqual(self.check(duplicate=True)["status"], "Invalid")
+        self.engine.image_to_string.assert_called_once()
 
     def test_pdf_renders_and_runs_ocr_per_page(self):
         result = self.check(sample("PDF", 2), "marks.pdf")
+        self.assertEqual(result["ocr_engine"], verifier.PDF_OCR)
         self.assertEqual(self.engine.image_to_string.call_count, 2)
         self.assertEqual(result["status"], "Verified")
         self.assertEqual(result["extracted_text_preview"], TEXT + "\n" + TEXT)
@@ -92,6 +122,26 @@ class EvidenceTests(unittest.TestCase):
             self.assert_unverified(self.check(b"pdf", "marks.pdf"))
         self.assertFalse(verifier.has_ocr_evidence("opencv-forensics", TEXT))
         self.assertFalse(verifier.has_ocr_evidence(verifier.IMAGE_OCR, "   "))
+
+    def test_legacy_image_report_preserves_forensics_and_stored_evidence(self):
+        from datetime import datetime
+
+        legacy = "opencv-forensics (tesseract binary unavailable)"
+        row = DocumentVerification(
+            created_at=datetime.now(), ocr_engine=legacy, extracted_text_preview="",
+            status="Unable to Verify", anomaly_score=0.38,
+            issues_json='["ELA warning", "Visual image integrity checks completed; text-level OCR '
+                        'requires Tesseract binary or searchable PDF for full field parsing."]',
+        )
+        report = documents._serialize_doc(row)
+        self.assertEqual(report["ocr_engine"], "opencv-forensics")
+        self.assertEqual(report["issues"][0], "ELA warning")
+        self.assertIn("No OCR text", report["issues"][1])
+        self.assertEqual(report["anomaly_score"], row.anomaly_score)
+        self.assertEqual(report["status"], row.status)
+        self.assertEqual(row.ocr_engine, legacy)
+        self.assertFalse(verifier.has_ocr_evidence(report["ocr_engine"], report["extracted_text_preview"]))
+        self.engine.image_to_string.assert_not_called()
 
     def test_upload_and_admin_review_contract(self):
         engine = create_engine("sqlite://", poolclass=StaticPool,
@@ -113,15 +163,15 @@ class EvidenceTests(unittest.TestCase):
         app.dependency_overrides[require_admin] = lambda: User(id=2, role="admin")
         client = self.enterContext(TestClient(app))
 
-        def upload():
+        def upload(raw):
             response = client.post("/api/documents/verify",
                 data={"document_type": "marks_card", "ephemeral": "true"},
-                files={"file": ("marks.png", self.png, "image/png")})
+                files={"file": ("marks.png", raw, "image/png")})
             self.assertEqual(response.status_code, 200)
             return response.json()
 
         self.engine.image_to_string.return_value = None
-        result = upload()
+        result = upload(self.png)
         self.assert_unverified(result)
         self.assertTrue(result["manual_review_requested"])
         url = "/api/admin/documents/{}/review".format(result["id"])
@@ -133,9 +183,14 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(client.post(url, json={"decision": "Rejected"}).json()["status"], "Invalid")
 
         self.engine.image_to_string.return_value = TEXT
-        second = upload()
+        # Use a different scan for the evidence-backed approval case.
+        second = upload(sample("JPEG"))
         self.assertEqual(set(second), set(result))
-        self.assertEqual(second["status"], "Suspicious")
+        self.assertTrue(second["extracted_text_preview"])
         url = "/api/admin/documents/{}/review".format(second["id"])
+        client.post("/api/documents/{}/manual-review".format(second["id"]),
+                    json={"reason": "Check OCR evidence"}).raise_for_status()
         approved = client.post(url, json={"decision": "Approved"})
         self.assertEqual(approved.json()["status"], "Verified")
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

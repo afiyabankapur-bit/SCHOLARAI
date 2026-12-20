@@ -26,6 +26,27 @@ from app.schemas import (
 router = APIRouter(prefix="/api/admin", tags=["Admin Management"])
 
 
+REVIEW_OUTCOMES = {"Approved": "Verified", "Rejected": "Invalid"}
+
+
+def _pending_review(doc: DocumentVerification) -> bool:
+    # Automatic referrals have no decision yet. Student requests set "Pending Review".
+    return doc.manual_review_requested and (
+        (doc.admin_decision is None and doc.status in {"Suspicious", "Unable to Verify"})
+        or (doc.admin_decision == "Pending Review"
+            and doc.status in {"Verified", "Invalid", "Suspicious", "Unable to Verify"})
+    )
+
+
+def _review_result(doc: DocumentVerification, payload: AdminDocReviewRequest) -> dict:
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Document record not found.")
+    if (doc.admin_decision != payload.decision or doc.status != REVIEW_OUTCOMES[payload.decision]
+            or (doc.admin_notes or "") != (payload.notes or "")):
+        raise HTTPException(status_code=409, detail="Document is not pending or the review has changed.")
+    return {"ok": True, "status": doc.status, "admin_decision": doc.admin_decision}
+
+
 @router.get("/overview")
 def admin_overview(
     _: User = Depends(require_admin),
@@ -38,7 +59,7 @@ def admin_overview(
 
     app_counts = Counter(a.status for a in apps)
     doc_counts = Counter(d.status for d in docs)
-    flagged = sum(1 for d in docs if d.status in {"Suspicious", "Unable to Verify"} or d.manual_review_requested)
+    flagged = sum(_pending_review(d) for d in docs)
 
     return {
         "total_students": len(students),
@@ -172,7 +193,7 @@ def delete_scholarship(
 
 @router.get("/documents")
 def list_documents_queue(
-    _: User = Depends(require_admin),
+    admin_user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     docs = db.query(DocumentVerification).order_by(DocumentVerification.created_at.desc()).all()
@@ -180,6 +201,7 @@ def list_documents_queue(
     items = []
     for d in docs:
         u = users.get(d.user_id)
+        reviewable = _pending_review(d) and d.user_id != admin_user.id
         try:
             issues = json.loads(d.issues_json)
         except Exception:
@@ -196,6 +218,8 @@ def list_documents_queue(
                 "anomaly_score": d.anomaly_score,
                 "issues": issues,
                 "manual_review_requested": d.manual_review_requested,
+                "can_review": reviewable,
+                "can_approve": reviewable and has_ocr_evidence(d.ocr_engine, d.extracted_text_preview),
                 "admin_decision": d.admin_decision,
                 "admin_notes": d.admin_notes,
                 "created_at": d.created_at.isoformat(),
@@ -211,19 +235,37 @@ def review_document(
     admin_user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    doc = db.query(DocumentVerification).filter(DocumentVerification.id == doc_id).first()
+    if payload.decision not in REVIEW_OUTCOMES:
+        raise HTTPException(status_code=400, detail="Invalid review decision.")
+
+    query = db.query(DocumentVerification).filter_by(id=doc_id)
+    doc = query.with_for_update().first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document record not found.")
-
+    if doc.user_id == admin_user.id:
+        raise HTTPException(status_code=403, detail="You cannot review your own document.")
     if payload.decision == "Approved" and not has_ocr_evidence(doc.ocr_engine, doc.extracted_text_preview):
         raise HTTPException(status_code=409, detail="Approval requires valid OCR evidence. Request a new scan.")
+    if not _pending_review(doc):
+        return _review_result(doc, payload)
 
-    doc.admin_decision = payload.decision
-    doc.admin_notes = payload.notes
-    if payload.decision == "Approved":
-        doc.status = "Verified"
-    elif payload.decision == "Rejected":
-        doc.status = "Invalid"
+    # Compare the original state in the write too, including on SQLite without row locks.
+    previous = doc.status
+    outcome = REVIEW_OUTCOMES[payload.decision]
+    target = query.filter_by(user_id=doc.user_id, file_hash=doc.file_hash)
+    changed = target.filter_by(
+        status=previous,
+        manual_review_requested=True, admin_decision=doc.admin_decision,
+        ocr_engine=doc.ocr_engine, extracted_text_preview=doc.extracted_text_preview,
+    ).update({
+        "admin_decision": payload.decision,
+        "admin_notes": payload.notes,
+        "status": outcome,
+        "manual_review_requested": False,
+    }, synchronize_session=False)
+    if not changed:
+        db.rollback()
+        return _review_result(target.populate_existing().first(), payload)
 
     db.add(
         Notification(
@@ -238,11 +280,12 @@ def review_document(
         ActivityLog(
             user_id=admin_user.id,
             action="ADMIN_DOC_REVIEW",
-            details=f"Admin marked Doc #{doc.id} ({doc.document_label}) as {payload.decision}",
+            details=f"Doc #{doc.id} ({doc.document_label}): {previous} -> {outcome} ({payload.decision})",
         )
     )
+    # Persist the decision, notification and audit event together.
     db.commit()
-    return {"ok": True, "status": doc.status, "admin_decision": doc.admin_decision}
+    return {"ok": True, "status": outcome, "admin_decision": payload.decision}
 
 
 @router.post("/notifications/broadcast")

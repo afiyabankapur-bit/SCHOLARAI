@@ -3,16 +3,48 @@ import os
 import secrets
 from pathlib import Path
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from sqlalchemy import insert, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import UPLOAD_DIR
 from app.core.security import encrypt_bytes, get_current_user
 from app.db.database import get_db
-from app.db.models import ActivityLog, DocumentVerification, Notification, StudentProfile, User
+from app.db.models import (
+    ActivityLog, DocumentFingerprint, DocumentVerification, Notification, StudentProfile, User,
+)
 from app.ocr_fraud.document_verifier import DOC_LABELS, compute_sha256, verify_uploaded_document
 from app.schemas import ManualReviewRequest
 
 router = APIRouter(prefix="/api/documents", tags=["AI Document Verification"])
+
+
+def import_existing_fingerprints(db: Session):
+    """Protect pre-upgrade uploads without changing or removing historical records."""
+    hashes = (
+        select(DocumentVerification.file_hash)
+        .outerjoin(DocumentFingerprint, DocumentFingerprint.file_hash == DocumentVerification.file_hash)
+        .where(DocumentFingerprint.file_hash.is_(None))
+        .distinct()
+    )
+    # Concurrent startup workers may discover the same missing hashes.
+    statement = insert(DocumentFingerprint).prefix_with("OR IGNORE", dialect="sqlite")
+    statement = statement.prefix_with("IGNORE", dialect="mysql")
+    db.execute(statement.from_select(["file_hash"], hashes))
+    db.commit()
+
+
+def _claim_fingerprint(db: Session, file_hash: str):
+    # The primary key arbitrates simultaneous uploads across workers. Do not commit
+    # until the screening record is saved, so a failed transaction remains retryable.
+    db.add(DocumentFingerprint(file_hash=file_hash))
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        if db.get(DocumentFingerprint, file_hash) is None:
+            raise
+        raise HTTPException(status_code=409, detail="This document has already been submitted.") from None
 
 
 def _serialize_doc(d: DocumentVerification) -> dict:
@@ -20,6 +52,16 @@ def _serialize_doc(d: DocumentVerification) -> dict:
         issues = json.loads(d.issues_json)
     except Exception:
         issues = [d.issues_json]
+    # Legacy scans recorded a guessed installation problem. Report only what ran.
+    engine = d.ocr_engine
+    if engine == "opencv-forensics (tesseract binary unavailable)":
+        engine = "opencv-forensics"
+        old_hint = ("Visual image integrity checks completed; text-level OCR requires "
+                    "Tesseract binary or searchable PDF for full field parsing.")
+        issues = [
+            "Visual checks completed. No OCR text was recorded for this scan."
+            if issue == old_hint else issue for issue in issues
+        ]
     return {
         "id": d.id,
         "document_type": d.document_type,
@@ -27,7 +69,7 @@ def _serialize_doc(d: DocumentVerification) -> dict:
         "filename": d.filename,
         "status": d.status,
         "anomaly_score": d.anomaly_score,
-        "ocr_engine": d.ocr_engine,
+        "ocr_engine": engine,
         "extracted_text_preview": d.extracted_text_preview or "",
         "issues": issues,
         "manual_review_requested": d.manual_review_requested,
@@ -71,11 +113,7 @@ async def verify_document(
         raise HTTPException(status_code=400, detail="Only PDF, JPG, and PNG files are allowed.")
 
     file_hash = compute_sha256(raw_bytes)
-    duplicate = (
-        db.query(DocumentVerification)
-        .filter(DocumentVerification.file_hash == file_hash)
-        .first()
-    )
+    _claim_fingerprint(db, file_hash)
 
     profile = db.query(StudentProfile).filter(StudentProfile.user_id == current_user.id).first()
     student_name = profile.full_name if profile else current_user.full_name
@@ -85,7 +123,7 @@ async def verify_document(
         filename=filename,
         doc_type=document_type,
         student_name=student_name,
-        is_duplicate_hash=duplicate is not None,
+        is_duplicate_hash=False,
     )
 
     encrypted_path_str = None
@@ -148,8 +186,18 @@ def request_manual_review(
     if not doc:
         raise HTTPException(status_code=404, detail="Document record not found.")
 
-    doc.manual_review_requested = True
-    doc.admin_decision = "Pending Review"
+    # Automatic referrals and previously requested reviews are already pending.
+    changed = db.query(DocumentVerification).filter(
+        DocumentVerification.id == doc.id,
+        DocumentVerification.user_id == current_user.id,
+        DocumentVerification.manual_review_requested.is_(False),
+        DocumentVerification.admin_decision.is_(None),
+    ).update({"manual_review_requested": True, "admin_decision": "Pending Review"},
+             synchronize_session=False)
+    if not changed:
+        db.rollback()
+        db.refresh(doc)
+        return _serialize_doc(doc)
     db.add(
         ActivityLog(
             user_id=current_user.id,

@@ -1,6 +1,8 @@
 import hashlib
 import io
+import os
 import re
+import sys
 from datetime import datetime
 from threading import Lock
 from time import monotonic
@@ -11,11 +13,27 @@ import numpy as np
 from PIL import Image, ImageChops
 
 
+def _tesseract_command() -> str:
+    for key in ("TESSERACT_CMD", "TESSERACT_PATH"):
+        command = os.getenv(key, "").strip()
+        if command:
+            return command
+
+    windows_exe = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+    if sys.platform == "win32" and os.path.isfile(windows_exe):
+        return windows_exe
+    return "tesseract"  # Let the OS search PATH as pytesseract normally does.
+
+
 try:
     import pytesseract
-    _HAS_PYTESSERACT = True
-except Exception:
+except Exception as e:
+    import traceback
+    traceback.print_exc()
     _HAS_PYTESSERACT = False
+else:
+    pytesseract.pytesseract.tesseract_cmd = _tesseract_command()
+    _HAS_PYTESSERACT = True
 
 
 DOC_LABELS = {
@@ -34,6 +52,7 @@ def compute_sha256(raw: bytes) -> str:
 
 
 IMAGE_OCR = "tesseract-ocr+opencv"
+IMAGE_OCR_NO_RESULT = "image-ocr-no-result"
 PDF_OCR = "tesseract-ocr+pdfium"
 _PDF_LOCK = Lock()  # PDFium must not be called concurrently from different threads.
 
@@ -57,7 +76,9 @@ def _recognize(image: Image.Image, timeout: float) -> str:
         return ""
     try:
         result = pytesseract.image_to_string(image, timeout=timeout)
-    except Exception:
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
         # Missing binary, timeout and OCR failures must never yield positive evidence.
         return ""
     return result.strip() if _usable_text(result) else ""
@@ -92,7 +113,9 @@ def _extract_pdf_text(raw: bytes) -> tuple[str, str]:
                 if not text:
                     return failure
                 pages.append(text)
-    except Exception:
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
         return failure
     return "\n".join(pages), PDF_OCR
 
@@ -145,7 +168,8 @@ def _analyze_image_forensics(raw: bytes) -> dict:
     noise_inconsistency = float(np.std(grid_stds) / max(1.0, np.mean(grid_stds))) if grid_stds else 0.0
 
     ocr_text = _recognize(pil_img, timeout=15)
-    ocr_engine = IMAGE_OCR if ocr_text else "image-ocr-unavailable"
+    # A working Tesseract can return no usable text, even on a readable image.
+    ocr_engine = IMAGE_OCR if ocr_text else IMAGE_OCR_NO_RESULT
 
     return {
         "readable": True,
@@ -247,10 +271,14 @@ def verify_uploaded_document(
     anomaly_score = 0.0
 
     if is_duplicate_hash:
-        issues.append(
-            "Duplicate file submission detected (identical cryptographic hash to a previously uploaded document)."
-        )
-        anomaly_score += 0.45
+        # Non-HTTP callers must also stop before decoding or running OCR.
+        return {
+            "status": "Invalid",
+            "anomaly_score": 1.0,
+            "ocr_engine": "duplicate-check",
+            "extracted_text_preview": "",
+            "issues": ["This document has already been submitted."],
+        }
 
     extracted_text = ""
     ocr_engine = "unknown"
@@ -312,7 +340,7 @@ def verify_uploaded_document(
         return {
             "status": "Unable to Verify",
             "anomaly_score": round(min(1.0, anomaly_score), 3),
-            "ocr_engine": "pdf-ocr-unavailable" if ext == "pdf" else "image-ocr-unavailable",
+            "ocr_engine": "pdf-ocr-unavailable" if ext == "pdf" else IMAGE_OCR_NO_RESULT,
             "extracted_text_preview": "",
             "issues": issues,
         }
@@ -324,7 +352,7 @@ def verify_uploaded_document(
 
     if any("expired" in i.lower() or "not detected" in i.lower() for i in issues) and anomaly_score >= 0.65:
         status = "Invalid"
-    elif anomaly_score >= 0.35 or is_duplicate_hash:
+    elif anomaly_score >= 0.35:
         status = "Suspicious"
     elif not issues:
         status = "Verified"
